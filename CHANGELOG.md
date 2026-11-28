@@ -1,3 +1,13 @@
+# [1.26.0](https://github.com/louislafosse/hacksor/compare/v1.25.0...v1.26.0) (2026-11-28)
+
+
+### Features
+
+* **engagement:** bind evidence to findings, track coverage, and gate out-of-scope traffic ([2c0d6ff](https://github.com/louislafosse/hacksor/commit/2c0d6ff1682eb6e335f9033ef284b3253f11b1ed))
+* **mcp:** add an intel reference server, and put the engagement CLIs behind one MCP server ([9afcc89](https://github.com/louislafosse/hacksor/commit/9afcc891e6d7f18734007aa79b76c4cfe004f990))
+* **runtime:** register both MCP servers, install the CLIs on every start, and own the mandate ([f3d7521](https://github.com/louislafosse/hacksor/commit/f3d7521f3868ec8e39d5ebfb6731fabc654132fb))
+* **ui:** highlight commands, embedded scripts and JSON output on tool cards ([dee68b9](https://github.com/louislafosse/hacksor/commit/dee68b9b763cd728909866534c3eb92e4dc51123))
+
 # [1.25.0](https://github.com/louislafosse/hacksor/compare/v1.24.2...v1.25.0) (2026-11-26)
 
 
