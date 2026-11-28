@@ -31,6 +31,108 @@ marked.use(markedHighlight({ langPrefix: "hljs language-", highlight: highlightC
 // KaTeX math ($…$ and $$…$$).
 marked.use(markedKatex({ throwOnError: false, nonStandard: true }));
 
+// --- highlighting inside tool cards --------------------------------------
+//
+// Markdown fences in an answer were highlighted; tool cards were not. That is
+// backwards, because most of the actual code in a session lives in a card: the
+// shell line the agent ran, the python it heredoc'd into it, and the JSON that
+// came back.
+//
+// TWO things keep this cheap, and both are load-bearing.
+//
+// 1. The language is always EXPLICIT. Measured here with the same harness that
+//    produced the HL_AUTO_MAX note above: `json` on 265 KB costs 32ms, while
+//    highlightAuto on 53 KB costs 533ms -- about 80x worse on a fifth of the
+//    input. Auto-detection on tool output is not an option.
+// 2. It runs ONCE, when the command finishes. Output arrives as a flood (a
+//    nuclei run emits thousands of chunks) and the streaming path appends text
+//    nodes batched to one paint per frame precisely to avoid re-rendering the
+//    buffer per chunk. Highlighting per delta would re-parse everything each
+//    time -- the O(n^2) that append path exists to prevent. So nothing is
+//    highlighted while it streams.
+const HILITE_MAX = 300_000;
+
+function hiliteHtml(text: string, lang: string): string | null {
+  if (!text || text.length > HILITE_MAX || !hljs.getLanguage(lang)) return null;
+  try { return hljs.highlight(text, { language: lang }).value; } catch { return null; }
+}
+
+/** Paint `text` into `el` highlighted as `lang`, or as plain text if that fails. */
+function paintCode(el: HTMLElement, text: string, lang: string | null) {
+  const html = lang ? hiliteHtml(text, lang) : null;
+  if (html) el.innerHTML = html;
+  else el.textContent = text;
+}
+
+/** The language of a tool's OUTPUT, when it obviously has one.
+ *
+ * Deliberately only JSON. Guessing at a scan dump is what highlightAuto does,
+ * and it is both wrong and slow; a tool that returns JSON is the case worth
+ * detecting because it is structured and the agent reads it constantly. */
+function outputLang(text: string): string | null {
+  const t = text.trim();
+  if (!t || t.length > HILITE_MAX || !/^[[{]/.test(t)) return null;
+  try { JSON.parse(t); return "json"; } catch { /* maybe JSONL */ }
+  // One JSON object per line: an audit log or a findings store read with `cat`.
+  // EVERY line has to parse, otherwise a log that merely opens with `{` gets
+  // highlighted as something it is not.
+  const lines = t.split("\n").filter((l) => l.trim());
+  if (lines.length < 2 || lines.length > 20_000) return null;
+  try {
+    for (const l of lines) JSON.parse(l);
+    return "json";
+  } catch { return null; }
+}
+
+/** The language of a script passed to an interpreter on the command line. */
+function scriptLang(invocation: string): string {
+  const s = invocation.toLowerCase();
+  if (/\bpython3?\b/.test(s)) return "python";
+  if (/\bnode\b/.test(s)) return "javascript";
+  if (/\bperl\b/.test(s)) return "perl";
+  if (/\bruby\b/.test(s)) return "ruby";
+  if (/\bjq\b/.test(s)) return "json";
+  return "bash";
+}
+
+const HEREDOC = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
+
+/** A shell command as HTML, with an embedded script body in its OWN language.
+ *
+ * `python3 - <<'PY' … PY` is one shell command containing a python program, and
+ * highlighting the whole thing as bash renders the python as noise. So the
+ * heredoc body is split out and highlighted as python (or node/perl/ruby, from
+ * the interpreter that opened it). Everything else is bash. */
+function commandHtml(cmd: string): string {
+  const bash = (t: string) => (t ? hiliteHtml(t, "bash") ?? escapeHtml(t) : "");
+  const m = HEREDOC.exec(cmd);
+  if (m) {
+    const nl = cmd.indexOf("\n", m.index);
+    if (nl !== -1) {
+      const head = cmd.slice(0, nl + 1);
+      const rest = cmd.slice(nl + 1);
+      // `<<-TAG` allows the terminator to be indented; plain `<<TAG` does not,
+      // but accepting leading whitespace either way costs nothing and avoids
+      // rendering the whole tail as a script when a command is indented.
+      const close = new RegExp(`^[ \t]*${m[2]}[ \t]*$`, "m").exec(rest);
+      const body = close ? rest.slice(0, close.index) : rest;
+      const tail = close ? rest.slice(close.index) : "";
+      const lang = scriptLang(head);
+      const inner = body ? hiliteHtml(body, lang) ?? escapeHtml(body) : "";
+      return bash(head) + inner + bash(tail);
+    }
+  }
+  // `python3 -c '…'`: the script is the quoted argument. Only when the quote
+  // closes the command, so a `-c` buried mid-pipeline is left as bash rather
+  // than guessed at.
+  const c = /^(.*?\b(?:python3?|node|perl|ruby)\s+(?:-\S+\s+)*-c\s*)(['"])([\s\S]*)\2\s*$/.exec(cmd);
+  if (c) {
+    const inner = hiliteHtml(c[3], scriptLang(c[1])) ?? escapeHtml(c[3]);
+    return bash(c[1]) + escapeHtml(c[2]) + inner + escapeHtml(c[2]);
+  }
+  return bash(cmd);
+}
+
 // A second, HIGHLIGHT-FREE renderer used for every intermediate repaint while a
 // message streams. Streaming re-renders the whole answer each repaint, so
 // paying for syntax highlighting on text that is about to be replaced is pure
@@ -1578,12 +1680,20 @@ const archList = document.getElementById("archlist") as HTMLDivElement;
 const archLabel = document.getElementById("archlabel") as HTMLElement;
 const recentsList = document.getElementById("recentslist") as HTMLDivElement;
 
-type Recent = { id: string; preview: string; updatedAt?: number; recencyAt?: number };
+type Recent = {
+  id: string; preview: string; updatedAt?: number; recencyAt?: number;
+  // "subagent" when this rollout is a worker `codex exec` rather than a chat.
+  // Every worker writes its own rollout into the same store, so one fan-out of
+  // 40 subdomains used to put 40 rows in the sidebar and bury the chat that
+  // launched them. These are nested under their parent instead.
+  kind?: string; parent?: string; role?: string;
+};
 let recents: Recent[] = [];
 // How many chats the sidebar renders before a "Show more" button; grows by a
 // page each time it's clicked so the whole history is reachable.
 const CHAT_PAGE = 80;
 let chatDisplayLimit = CHAT_PAGE;
+
 
 async function loadRecents() {
   try {
@@ -1749,8 +1859,13 @@ function renderSidebar() {
   for (const s of active) {
     rows.push({ key: s.id, tid: s.threadId, title: s.title, sub: shortPath(s.workingDir), recency: s.recency, session: s });
   }
+  // A subagent run is a step INSIDE a conversation, not a conversation, so it
+  // never appears here. It is shown on the chat page as a card you can open.
+  // Without this filter every worker `codex exec` is its own sidebar row and one
+  // fan-out of 40 subdomains buries the chat that launched them.
   for (const r of recents) {
-    if (!r.id || openByThread.has(r.id) || archivedIds.has(r.id) || hiddenIds.has(r.id)) continue;
+    if (!r.id || archivedIds.has(r.id) || hiddenIds.has(r.id)) continue;
+    if (r.kind === "subagent" || openByThread.has(r.id)) continue;
     rows.push({ key: r.id, tid: r.id, title: storedTitle(r.id) || (r.preview || "Untitled chat").slice(0, 60), sub: "", recency: r.recencyAt ?? r.updatedAt ?? 0 });
   }
   // Pinned chats float to the top (still recency-sorted within each group).
@@ -1840,11 +1955,13 @@ function renderSidebar() {
     if (catsClosed.has(cat.name)) continue;
     group.forEach((row, i) => {
       const e = rowEl(row);
-      // Indent and rail: without them a filed chat is indistinguishable from a
-      // loose one, and the group reads as a heading with nothing under it.
-      e.classList.add("in-cat");
-      if (i === group.length - 1) e.classList.add("cat-last");
-      if (cat.color) e.style.setProperty("--cat-color", cat.color);
+      ((e) => {
+        // Indent and rail: without them a filed chat is indistinguishable from a
+        // loose one, and the group reads as a heading with nothing under it.
+        e.classList.add("in-cat");
+        if (i === group.length - 1) e.classList.add("cat-last");
+        if (cat.color) e.style.setProperty("--cat-color", cat.color);
+      })(e);
       sessList.appendChild(e);
     });
   }
@@ -2536,13 +2653,25 @@ async function boot() {
   prepareRuntime();
   showStartupGate("Starting the runtime…");
   try {
-    await loadModels();
+    // Capped. Waiting for models is right, waiting forever is not: a model
+    // list that is slow for its own reasons would otherwise hold the whole
+    // window, and the user can see the runtime is up in Docker while this
+    // still says "please wait". Past the cap the gate lifts and the runtime
+    // banner carries the state instead.
+    await Promise.race([
+      loadModels(),
+      new Promise<void>((resolve) => setTimeout(resolve, 45000)),
+    ]);
   } catch (e) {
     failStartupGate(String(e));
   }
   if (state.models.length) hideStartupGate();
   else if (state.keys.openrouter || state.keys.vercel) {
-    failStartupGate("The runtime started but no models were listed. Open Settings → Providers, or try again.");
+    // Still loading when the cap expired, or genuinely empty. Either way the
+    // window becomes usable and the model chip shows what is happening.
+    hideStartupGate();
+    hint.textContent = "Models are still loading — the picker fills in when the proxy answers.";
+    void loadModels();
   } else {
     // No key yet: onboarding below is the right next step, not a gate.
     hideStartupGate();
@@ -2800,6 +2929,9 @@ async function loadModels() {
     }
     updateChips();
     updateHint();
+    // The context meter reads the window off the model list, so a chip drawn
+    // before this point was measured against a window nobody knew yet.
+    renderContextMeter(activeSession());
   } catch (err) {
     const s = String(err);
     // An empty catalog is EXPECTED while the Docker runtime is still coming up
@@ -4055,9 +4187,16 @@ function syncScrollLock() {
 function contextUsage(session: Session | undefined): { used: number; win: number; exact: boolean } {
   if (!session) return { used: 0, win: 0, exact: false };
   const modelWin = state.models.find((m) => m.id === (session.model || state.model))?.context_length ?? 0;
-  const win = session.ctxWindow || modelWin || 0;
-  if (session.ctxUsed) return { used: session.ctxUsed, win, exact: true };
-  return { used: Math.round((session.ctxChars ?? 0) / 4), win, exact: false };
+  const used = session.ctxUsed || Math.round((session.ctxChars ?? 0) / 4);
+  // `ctxWindow` is what codex reported, and it is authoritative — until it
+  // contradicts itself. A figure left over from a smaller window (a model
+  // switch, or a reading taken before the model list was known) makes the chip
+  // read 100% while the breakdown behind it says 6%, because the breakdown is
+  // computed later against the model's real window. When the reported window
+  // cannot hold what is already in the conversation, it is the stale number.
+  let win = session.ctxWindow || modelWin || 0;
+  if (modelWin > win && used > win) win = modelWin;
+  return { used, win, exact: !!session.ctxUsed };
 }
 
 // Rough size of one completed item, for the context estimate. Walks the few
@@ -4895,6 +5034,11 @@ function drawerCards(): HTMLElement[] {
 
 function showDrawerCard(card: HTMLElement) {
   const pre = card.querySelector("pre") as HTMLElement | null;
+  // Stepping onto a subagent with the transport must show the WORKER, the same
+  // as clicking it would. Otherwise prev/next quietly drops you into the raw
+  // stdout buffer of a card that looks like it should show a conversation.
+  const sa = card.classList.contains("subagent") ? subagentOf.get(card) : undefined;
+  if (sa && pre) { void openSubagentDrawer(sa, pre, card); return; }
   const icon = card.querySelector(".head .icon")?.textContent ?? "❯";
   const label = card.querySelector(".head .label")?.textContent ?? "output";
   openToolDrawer(icon, label, (pre && fullOutput.get(pre)) ?? pre?.textContent ?? "", card);
@@ -4921,6 +5065,9 @@ function refreshDrawerTransport() {
 }
 
 function openToolDrawer(icon: string, title: string, content: string, card?: HTMLElement) {
+  // Moving to another run stops following the previous one. openSubagentDrawer
+  // re-arms after calling this.
+  stopSubagentFollow();
   buildDrawerOpen = false; // a tool output, not the live build log (the caller re-sets it)
   drawerCard = card ?? null;
   const drawer = document.getElementById("tooldrawer") as HTMLElement;
@@ -4928,12 +5075,15 @@ function openToolDrawer(icon: string, title: string, content: string, card?: HTM
   (document.getElementById("td-title") as HTMLElement).textContent = title;
   document.getElementById("td-tool")?.classList.remove("expanded");
   document.getElementById("td-icon")?.setAttribute("aria-expanded", "false");
-  (document.getElementById("td-body") as HTMLElement).textContent = content;
+  // The drawer is where a large JSON actually gets read, so highlight it here
+  // too. Anything that is not JSON stays plain text, by outputLang's design.
+  paintCode(document.getElementById("td-body") as HTMLElement, content, outputLang(content));
   drawer.hidden = false;
   document.getElementById("app")!.classList.add("drawer-open");
   refreshDrawerTransport();
 }
 function closeToolDrawer() {
+  stopSubagentFollow();
   buildDrawerOpen = false;
   (document.getElementById("tooldrawer") as HTMLElement).hidden = true;
   document.getElementById("app")!.classList.remove("drawer-open");
@@ -5203,6 +5353,150 @@ function renderBgJobs(session: Session | undefined) {
 // it ran. Severity and title are the two things worth seeing at a glance while
 // scrolling an engagement; the rest stays in the ledger and the report.
 interface ParsedFinding { title: string; severity: string; cvss: string; url: string; }
+// ---- subagent runs, surfaced in the conversation that started them -------
+//
+// A worker is a STEP inside this chat, not a chat of its own, so it belongs
+// here rather than in the sidebar: one fan-out of 40 subdomains would otherwise
+// add 40 rows and bury the conversation that launched them. The card says what
+// was delegated; opening it shows Hacksor's computer on that worker — its live
+// output while it runs, its own transcript once it has finished.
+type SubagentRun = { mode: "run" | "map"; role: string; task: string };
+// What each subagent card represents, so the drawer transport and the card
+// itself open the same view rather than two different ones.
+const subagentOf = new WeakMap<HTMLElement, SubagentRun>();
+
+function parseSubagent(cmd: string): SubagentRun | null {
+  const m = cmd.match(/\bhacksor-subagent\s+(?:[^\s]+\s+)*?(run|map)\b/);
+  if (!m) return null;
+  const grab = (flag: string): string => {
+    const g = cmd.match(new RegExp(`${flag}\\s+(?:"([^"]*)"|'([^']*)'|(\\S+))`));
+    return g ? (g[1] ?? g[2] ?? g[3] ?? "") : "";
+  };
+  let task = grab("--task");
+  if (!task) {
+    // `run` takes its task as the last positional, which the agent quotes.
+    const quoted = [...cmd.matchAll(/"([^"]{10,})"|'([^']{10,})'/g)].map((x) => x[1] ?? x[2]);
+    task = quoted[quoted.length - 1] ?? "";
+  }
+  return { mode: m[1] as "run" | "map", role: grab("--role") || "task", task: task.trim() };
+}
+
+// `codex exec` prints this line on start, so the worker's own transcript is
+// findable once the run is over. Without it we can still show the live output.
+function workerThreadId(buffer: string): string | null {
+  const m = buffer.match(/session id:\s*([0-9a-fA-F-]{36})/);
+  return m ? m[1] : null;
+}
+
+/// Flatten a worker's rollout into readable text for the drawer's <pre>.
+function workerTranscriptText(items: any[]): string {
+  const out: string[] = [];
+  for (const it of items) {
+    const t = it?.type;
+    if (t === "agentMessage" && it.text) out.push(`\u25b8 worker\n${it.text}\n`);
+    else if (t === "reasoning" && it.text) out.push(`\u2217 thinking\n${it.text}\n`);
+    else if (t === "commandExecution" && it.command) {
+      const code = it.exitCode ?? "";
+      out.push(`\u276f ${it.command}${code === "" ? "" : `   (exit ${code})`}`);
+      const o = (it.aggregatedOutput ?? "").trim();
+      if (o) out.push(o.length > 4000 ? o.slice(0, 4000) + "\n… truncated …" : o);
+      out.push("");
+    }
+  }
+  return out.join("\n").trim();
+}
+
+// The worker view FOLLOWS the run. A subagent takes minutes, and a snapshot
+// meant closing and re-opening the panel to see what it had done since — which
+// is the one thing you want from a panel watching an agent work.
+let subagentFollow = 0;
+
+function stopSubagentFollow() {
+  if (subagentFollow) { clearInterval(subagentFollow); subagentFollow = 0; }
+}
+
+/// Open Hacksor's computer on one subagent run, and keep it current.
+async function openSubagentDrawer(info: SubagentRun, pre: HTMLElement, card: HTMLElement) {
+  const label = info.task ? info.task.slice(0, 70) : info.mode;
+  const title = `subagent · ${info.role} — ${label}`;
+  const body = () => document.getElementById("td-body") as HTMLElement;
+  stopSubagentFollow();
+  openToolDrawer("\u2726", title,
+                 (fullOutput.get(pre) ?? pre.textContent ?? "") || "(starting the worker…)", card);
+
+  // Keep the scroll pinned to the end only while the reader is already there,
+  // so following does not yank them out of something they are reading.
+  let lastText = "";
+  const paint = (text: string) => {
+    if (!text || text === lastText) return;
+    const el2 = body();
+    const atEnd = el2.scrollHeight - el2.scrollTop - el2.clientHeight < 40;
+    el2.textContent = text;
+    lastText = text;
+    if (atEnd) el2.scrollTop = el2.scrollHeight;
+  };
+
+  const tick = async () => {
+    // The drawer may have moved to another card, or been closed.
+    if (drawerCard !== card || (document.getElementById("tooldrawer") as HTMLElement).hidden) {
+      stopSubagentFollow();
+      return;
+    }
+    const live = fullOutput.get(pre) ?? pre.textContent ?? "";
+    const tid = workerThreadId(live);
+    if (tid) {
+      try {
+        const tr = await invoke<Transcript>("read_transcript", { threadId: tid, limit: TRANSCRIPT_CAP });
+        const text = workerTranscriptText(tr.items ?? []);
+        if (text) {
+          // Still running: say so, so an unfinished run is not mistaken for a
+          // short one that simply stopped talking.
+          const running = card.querySelector(".status")?.classList.contains("running");
+          paint(text + (running ? "\n\n…the worker is still going." : ""));
+          return;
+        }
+      } catch {
+        // The rollout may not exist yet; fall through to the live output.
+      }
+    }
+    paint(live || "(starting the worker…)");
+  };
+
+  await tick();
+  // Poll rather than subscribe: the worker is a separate codex process writing
+  // its own rollout, so there is no event stream of ours to listen to. Stops
+  // as soon as the worker is done and the panel has caught up.
+  subagentFollow = window.setInterval(() => {
+    const running = card.querySelector(".status")?.classList.contains("running");
+    void tick().then(() => { if (!running) stopSubagentFollow(); });
+  }, 1500);
+}
+
+/// Turn a plain command card into a subagent card.
+function markSubagentCard(card: HTMLElement, pre: HTMLElement, label: HTMLElement,
+                          info: SubagentRun, command: string) {
+  if (card.classList.contains("subagent")) return;
+  card.classList.add("subagent");
+  subagentOf.set(card, info);
+  const head = card.querySelector(".head") as HTMLElement;
+  (head.querySelector(".icon") as HTMLElement).textContent = "\u2726";
+  label.textContent = info.task || command;
+  label.title = command;
+  const role = el("span", "sa-role", escapeHtml(info.mode === "map" ? `${info.role} ×n` : info.role));
+  head.insertBefore(role, head.querySelector(".status"));
+  const open = el("button", "sa-open", "open");
+  open.title = "Open this subagent in Hacksor's computer";
+  open.addEventListener("click", (e) => { e.stopPropagation(); void openSubagentDrawer(info, pre, card); });
+  head.insertBefore(open, head.querySelector(".status"));
+  // The ⤢ button opens the worker too, not the raw stdout buffer.
+  const expand = head.querySelector(".card-expand") as HTMLElement | null;
+  if (expand) {
+    const fresh = expand.cloneNode(true) as HTMLElement;  // drop the stock handler
+    expand.replaceWith(fresh);
+    fresh.addEventListener("click", (e) => { e.stopPropagation(); void openSubagentDrawer(info, pre, card); });
+  }
+}
+
 function parseFindingAdd(cmd: string): ParsedFinding | null {
   if (!/\bhacksor-findings\b[\s\S]*\badd\b/.test(cmd)) return null;
   // Values may be quoted (single or double) or bare.
@@ -5332,6 +5626,26 @@ function findingCard(f: ParsedFinding): HTMLElement {
         `… ${dropped.toLocaleString()} earlier characters hidden — use ⤢ for the full output …\n${kept}`;
       domLen = kept.length;
     };
+    // The one highlighting pass, after the flood has stopped. Only what the DOM
+    // actually holds is highlighted: the trimmed head stays a plain notice, and
+    // the full text remains available through ⤢ either way.
+    const hiliteOutput = () => {
+      const text = b.buffer;
+      const lang = outputLang(text);
+      if (!lang) return;
+      if (text.length <= CMD_OUTPUT_DOM_MAX) {
+        const html = hiliteHtml(text, lang);
+        if (html) pre.innerHTML = html;
+        return;
+      }
+      const kept = text.slice(-CMD_OUTPUT_DOM_KEEP);
+      const html = hiliteHtml(kept, lang);
+      if (!html) return;
+      const dropped = text.length - kept.length;
+      pre.innerHTML =
+        escapeHtml(`… ${dropped.toLocaleString()} earlier characters hidden — use ⤢ for the full output …\n`)
+        + html;
+    };
     const flush = () => {
       raf = 0;
       if (!pending) return;
@@ -5353,8 +5667,15 @@ function findingCard(f: ParsedFinding): HTMLElement {
         if (raf) { cancelAnimationFrame(raf); raf = 0; }
         pending = "";
         if (item.command) {
-          label.textContent = item.command;
+          // Highlighted as a shell line; a heredoc'd script inside it gets its
+          // own language. markSubagentCard below replaces this with the task
+          // title when the command is a delegation, which is what it should be.
+          label.innerHTML = commandHtml(item.command);
           label.title = item.command;
+          // Delegating work is worth showing as itself rather than as a shell
+          // line: the card names the task and opens the worker.
+          const sa = parseSubagent(item.command);
+          if (sa) markSubagentCard(card, pre, label, sa, item.command);
           // Recording a finding is the moment worth surfacing: show it as a
           // card above the command instead of leaving it buried in a terminal
           // block the reader has to expand.
@@ -5365,6 +5686,7 @@ function findingCard(f: ParsedFinding): HTMLElement {
           }
         }
         if (item.aggregatedOutput) { b.buffer = item.aggregatedOutput; setPre(item.aggregatedOutput); }
+        hiliteOutput();
         const code = item.exitCode, st = item.status;
         if (st === "failed" || (typeof code === "number" && code !== 0)) { status.textContent = `exit ${code ?? "?"}`; status.className = "status fail"; }
         else if (st === "declined") { status.textContent = "declined"; status.className = "status fail"; }
@@ -5397,11 +5719,19 @@ function findingCard(f: ParsedFinding): HTMLElement {
     const { card, pre, label } = toolCard("⌕", "web search", "collapsed");
     return {
       root: card, buffer: "",
-      setFinal: (item) => { if (item.query) label.textContent = "search: " + item.query; pre.textContent = JSON.stringify(item.results ?? item, null, 2); },
+      setFinal: (item) => {
+        if (item.query) label.textContent = "search: " + item.query;
+        paintCode(pre, JSON.stringify(item.results ?? item, null, 2), "json");
+      },
     };
   }
   const { card, pre } = toolCard("•", kind, "collapsed");
-  return { root: card, buffer: "", setFinal: (item) => (pre.textContent = JSON.stringify(item, null, 2)) };
+  // Everything else — an MCP tool call above all — is rendered as JSON, so it
+  // is highlighted as JSON rather than guessed at.
+  return {
+    root: card, buffer: "",
+    setFinal: (item) => paintCode(pre, JSON.stringify(item, null, 2), "json"),
+  };
 }
 
 function renderPlan(session: Session, params: any) {

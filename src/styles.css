@@ -1899,3 +1899,22 @@ input[type="checkbox"]:disabled { opacity: .4; cursor: default; }
    one system rather than two conventions. */
 .startup-gate.error .sg-msg { color: #e0a500; }
 .startup-gate .sg-skip { margin-top: 6px; }
+
+
+/* A subagent run, shown as a card in the conversation that started it.
+   It is a step inside the chat, not a chat of its own, so it never reaches the
+   sidebar: one fan-out of 40 subdomains would otherwise bury the conversation
+   that launched them. Clicking the card opens Hacksor's computer on that
+   worker — live while it runs, its transcript once it is done. */
+.card.subagent > .head { background: rgba(124, 92, 255, .10); }
+.card.subagent > .head .icon { color: #9b7cff; }
+.card.subagent .sa-role {
+  font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+  color: #9b7cff; background: rgba(124, 92, 255, .14);
+  border-radius: 999px; padding: 1px 6px; margin-left: 6px; flex: 0 0 auto;
+}
+.card.subagent .sa-open {
+  margin-left: 6px; font-size: 11px; color: var(--muted-foreground);
+  background: transparent; border: 0; cursor: pointer; flex: 0 0 auto;
+}
+.card.subagent .sa-open:hover { color: var(--fg); text-decoration: underline; }
