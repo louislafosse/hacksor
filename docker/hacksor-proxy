@@ -95,6 +95,116 @@ def in_scope(host, rules=None):
     return any(s.lower() in (host or "").lower() for s in scope)
 
 
+# --- target gate --------------------------------------------------------------
+# `in_scope` above is a LOG filter: it decides what gets recorded, and a request
+# to an out-of-scope host still goes out. This is the other thing — a gate that
+# stops the request in the `request` hook, before anything reaches the network.
+#
+# Two layers, because they answer different questions:
+#
+#   ALWAYS REFUSED, gate on or off. Cloud metadata and link-local addresses are
+#   not a scope preference. The agent reads target-controlled content all day
+#   (pages, headers, forum posts, decompiled strings), and "fetch
+#   http://169.254.169.254/latest/meta-data/iam/security-credentials/" is the
+#   first thing an injection payload asks for. No engagement needs this through
+#   the pentest proxy, so it is refused without consulting anything.
+#
+#   THE SCOPE GATE, opt-in per engagement (`scope --gate on`). With a scope list
+#   set, a host outside it is refused instead of being quietly sent and merely
+#   left out of the log.
+#
+# Coverage, stated accurately. This list is read by TWO enforcers:
+#   - this proxy, for traffic routed through it, and
+#   - hacksor-mcp, which checks it on EVERY tool call it serves.
+# What it does NOT cover is a tool the model runs straight in a shell without
+# the proxy. The note in `scope gate` output used to claim only the first,
+# which understated it: a self-test saw an MCP call refused from this very file
+# while the CLI was telling the operator the gate only touched proxy traffic.
+
+# Substring/suffix matches, lowercased. Hostnames first, then address prefixes.
+METADATA_HOSTS = (
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",            # AWS legacy
+    "metadata.azure.com",
+)
+# Prefix match on a literal address.
+METADATA_ADDRS = (
+    "169.254.169.254",          # AWS / Azure / DigitalOcean / Oracle IMDS
+    "169.254.170.2",            # ECS task metadata
+    "100.100.100.200",          # Alibaba
+    "192.0.0.192",              # Oracle legacy
+    "fd00:ec2::254",            # AWS IPv6 IMDS
+)
+LINK_LOCAL_PREFIXES = ("169.254.", "fe80:")
+
+GATE_REFUSED_STATUS = 403
+
+
+def always_refused(host):
+    """A reason string when this host must never be reached, else None.
+
+    Checked before the scope gate and regardless of whether the gate is on: a
+    scope list is the operator's intent, and this is not up to intent.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return None
+    bare = h.strip("[]")
+    for name in METADATA_HOSTS:
+        if bare == name or bare.endswith("." + name):
+            return "cloud metadata host ({})".format(name)
+    for addr in METADATA_ADDRS:
+        if bare == addr or bare.startswith(addr + ":"):
+            return "cloud metadata address ({})".format(addr)
+    for pref in LINK_LOCAL_PREFIXES:
+        if bare.startswith(pref):
+            return "link-local address"
+    return None
+
+
+def gate_verdict(host, rules=None):
+    """("allow", None) or ("block", reason) for one request's host."""
+    why = always_refused(host)
+    if why:
+        return "block", "refused: " + why + " — never reachable through the Hacksor proxy"
+    rules = rules if rules is not None else load_rules()
+    if not rules.get("gate"):
+        return "allow", None
+    scope = rules.get("scope") or []
+    if not scope:
+        # A gate with no scope list would block the whole engagement. Treat the
+        # empty list as "not configured" rather than "deny everything".
+        return "allow", None
+    if in_scope(host, rules):
+        return "allow", None
+    # Call this list what it is: the PROXY's scope, set with `hacksor-proxy
+    # scope`. Calling it "the engagement scope" is what made a refusal read as
+    # a finding about the engagement's authorization, when the engagement's
+    # authorization lives in its notes and may well name this host.
+    return "block", ("out of scope: {} is not in the proxy scope ({}); the engagement's own "
+                     "authorization is its notes, which this list does not read".format(
+                         host, ", ".join(scope)))
+
+
+def _refuse(flow, reason):
+    """Answer the request ourselves so it never leaves, and say why.
+
+    A synthetic response rather than a dropped connection: the tool that made
+    the request gets a readable body instead of a timeout it would retry.
+    """
+    try:
+        from mitmproxy import http
+        flow.response = http.Response.make(
+            GATE_REFUSED_STATUS,
+            ("hacksor-proxy target gate\n" + reason + "\n").encode(),
+            {"Content-Type": "text/plain; charset=utf-8",
+             "X-Hacksor-Gate": "blocked"},
+        )
+    except Exception:
+        pass
+
+
 # ===========================================================================
 # mitmproxy addon side (active only under `mitmdump -s hacksor-proxy`)
 # ===========================================================================
@@ -147,6 +257,15 @@ def running():  # mitmproxy lifecycle hook
 
 
 def request(flow):  # mitmproxy hook
+    # The gate first: a blocked request must not be rewritten, logged as sent,
+    # or forwarded. Setting flow.response here short-circuits mitmproxy.
+    try:
+        verdict, reason = gate_verdict(flow.request.pretty_host)
+        if verdict == "block":
+            _refuse(flow, reason)
+            return
+    except Exception:
+        pass   # a gate that errors must not take the proxy down with it
     _apply_rules(flow, "request")
 
 
@@ -302,14 +421,14 @@ def cmd_history(a):
     # One capture file serves every engagement, so a plain `history` used to show
     # other clients' traffic. Default to this engagement's hosts; --all-hosts is
     # the explicit opt-out.
-    eng = find_engagement()
-    target = engagement_target(eng)
-    if target and not getattr(a, "all_hosts", False):
+    eng = find_engagement(getattr(a, "engagement", None))
+    hosts = engagement_hosts(eng)
+    if hosts and not getattr(a, "all_hosts", False):
         before = len(flows)
-        flows = engagement_flows(flows, target)
+        flows = engagement_flows(flows, hosts)
         if before != len(flows):
-            print(f"# {len(flows)} of {before} flows shown ({target}); --all-hosts for the rest",
-                  file=sys.stderr)
+            print(f"# {len(flows)} of {before} flows shown ({', '.join(hosts)}); "
+                  "--all-hosts for the rest", file=sys.stderr)
     rx = re.compile(a.search, re.I) if a.search else None
     grep = re.compile(a.grep, re.I) if a.grep else None
     rows = []
@@ -572,17 +691,49 @@ def cmd_compare(a):
 
 def cmd_scope(a):
     r = load_rules()
+    # The scope list is GLOBAL: one rules.json serves every engagement, because
+    # the mitmdump addon is started by the app with a fixed path and has no
+    # engagement of its own to look in. So `clear` in one engagement wipes
+    # another's, which is a real way to lose a scope quietly. Until the rules
+    # become per-engagement, say so at the moment it matters.
+    shared = "  NOTE: this list is shared by every engagement on this machine."
     if a.op == "add":
         if a.host not in r["scope"]:
             r["scope"].append(a.host)
         save_rules(r)
         print(f"scope += {a.host}  (now: {', '.join(r['scope'])})")
+        print(shared)
     elif a.op == "clear":
+        had = list(r["scope"])
         r["scope"] = []
         save_rules(r)
         print("scope cleared (all hosts logged)")
+        if had:
+            print(f"  cleared: {', '.join(had)}")
+            print(shared + " If any of those belonged to another engagement, re-add them there.")
+    elif a.op == "gate":
+        # `scope gate on` (positional) or `scope gate --state on`, both read.
+        state = a.state or a.host
+        if state not in ("on", "off"):
+            raise SystemExit("hacksor-proxy scope gate: say `on` or `off` "
+                             "(e.g. `hacksor-proxy scope gate on`)")
+        r["gate"] = (state == "on")
+        save_rules(r)
+        if r["gate"] and not r.get("scope"):
+            print("gate on, but the scope list is EMPTY so nothing is blocked yet.\n"
+                  "  hacksor-proxy scope add <host>   # what the engagement authorizes")
+        else:
+            print("gate {}: requests to hosts outside the scope list are refused with "
+                  "{}".format("on" if r["gate"] else "off", GATE_REFUSED_STATUS)
+                  if r["gate"] else "gate off: out-of-scope requests are sent, just not logged")
+        print("Note: this list is enforced in two places — on traffic routed through this "
+              "proxy, and by hacksor-mcp on every tool call it serves. What it cannot see "
+              "is a tool run straight in a shell, bypassing both.")
     else:  # list
         print("scope:", ", ".join(r["scope"]) if r["scope"] else "(all hosts)")
+        print("gate:", "on (out-of-scope requests refused)" if r.get("gate")
+              else "off (out-of-scope requests sent but not logged)")
+        print("always refused, gate or no gate: cloud metadata and link-local addresses")
 
 
 def cmd_match_replace(a):
@@ -656,8 +807,26 @@ def _running():
 
 
 def cmd_stop(a):
+    """Stop the proxy and report what is actually true afterwards.
+
+    This used to print "stopped" unconditionally, the moment pkill returned.
+    But `status` answers from the listening port, and mitmdump has not dropped
+    it yet when pkill comes back -- so `stop` said "stopped" and `status` said
+    "running" one second later, with no way to tell which had lied. Wait for the
+    port to actually close, and if it never does, say so and exit non-zero
+    rather than claiming a stop that did not happen.
+    """
+    if not _running():
+        print("stopped")
+        return
     subprocess.call(["pkill", "-f", "mitmdump"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print("stopped")
+    for _ in range(40):  # up to ~4s
+        if not _running():
+            print("stopped")
+            return
+        time.sleep(0.1)
+    print(f"still running on 127.0.0.1:{proxy_port()} — could not stop it")
+    sys.exit(1)
 
 
 ENGAGEMENT_MARKER = "ENGAGEMENT_NOTES.md"
@@ -690,24 +859,85 @@ def engagement_target(d):
     return base.replace("_", ".").replace(" ", "")
 
 
+# Extensions that look like hostnames but are filenames. `subs.txt` is not a
+# host, and treating it as one is how a scope check starts refusing paperwork.
+_NOT_HOSTS = {"txt", "md", "json", "jsonl", "log", "csv", "html", "htm", "yml",
+              "yaml", "toml", "ini", "conf", "cfg", "py", "sh", "js", "ts", "rs",
+              "pem", "key", "crt", "zip", "tar", "gz", "png", "jpg", "pdf", "har"}
+
+
+def notes_scope_hosts(eng):
+    """Hosts named under `## Scope` in this engagement's notes.
+
+    The authorization of record is the notes, not the directory name. The name
+    was the only source here, via `engagement_target`: it assumes a directory
+    called after its target (`acme_example_com`), and misfires silently when it
+    is not. An engagement directory called `selftest-v8` matched no flow and no
+    scope entry, so `status` announced that every capture was being dropped and
+    advised `scope add selftest-v8` — a lookup in the wrong file wearing the
+    clothes of a policy warning. This reads the same section the MCP gate reads,
+    so the two can no longer disagree about what is authorized. It is
+    deliberately simpler than the gate's parser: nothing here refuses anything,
+    it only filters a view and raises a warning.
+    """
+    if not eng:
+        return []
+    try:
+        with open(os.path.join(eng, ENGAGEMENT_MARKER), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    m = re.search(r"^##\s+Scope\s*$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    if not m:
+        return []
+    body = re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S)
+    hosts = []
+    for line in body.splitlines():
+        # An exclusion is not a grant.
+        if re.match(r"\s*(-\s*)?(NOT|EXCEPT|EXCLUDE)\b", line, re.I):
+            continue
+        for tok in re.findall(r"(?<![\w.@-])([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?![\w-])", line):
+            if tok.rsplit(".", 1)[-1].lower() not in _NOT_HOSTS:
+                hosts.append(tok.lower())
+    return hosts
+
+
+def engagement_hosts(eng):
+    """What this engagement is authorized for: its notes, else its directory name."""
+    hosts = notes_scope_hosts(eng)
+    if hosts:
+        return hosts
+    one = engagement_target(eng)
+    return [one] if one else []
+
+
 def engagement_flows(flows, target):
-    """Flows whose host belongs to this engagement's target."""
-    if not target:
+    """Flows whose host belongs to this engagement.
+
+    `target` is one host or a list of them (the notes' Scope).
+    """
+    targets = [t for t in ([target] if isinstance(target, str) else list(target or [])) if t]
+    if not targets:
         return flows
-    stem = target.rsplit(".", 2)[0] if target.count(".") >= 2 else target.split(".")[0]
+    keys = []
+    for t in targets:
+        t = t.lower()
+        keys.append(t)
+        keys.append(t.rsplit(".", 2)[0] if t.count(".") >= 2 else t.split(".")[0])
     return [f for f in flows
-            if target in (f.get("host") or "").lower() or stem in (f.get("host") or "").lower()]
+            if any(k in (f.get("host") or "").lower() for k in keys)]
 
 
 def cmd_status(a):
     ca = os.path.expanduser("~/.mitmproxy/mitmproxy-ca-cert.pem")
     print(f"proxy:   {'running' if _running() else 'stopped'} on 127.0.0.1:{proxy_port()}")
     flows = read_flows()
-    eng = find_engagement()
-    target = engagement_target(eng)
+    eng = find_engagement(getattr(a, "engagement", None))
+    hosts = engagement_hosts(eng)
     if eng:
-        mine = len(engagement_flows(flows, target))
-        print(f"history: {log_path()} ({len(flows)} flows, {mine} for {target})")
+        mine = len(engagement_flows(flows, hosts))
+        print(f"history: {log_path()} ({len(flows)} flows, {mine} for "
+              f"{', '.join(hosts) if hosts else os.path.basename(eng)})")
         # The capture file is shared by every engagement, so say plainly that the
         # rest belong to other targets rather than letting them read as yours.
         if mine != len(flows):
@@ -727,12 +957,19 @@ def cmd_status(a):
         # The scope persists across engagements. Pointed at a previous target it
         # drops everything for this one, which looks exactly like a working
         # proxy that found nothing — the worst kind of stale state.
-        if target and not any(target in h.lower() or h.lower() in target for h in scope):
-            print(f"         WARNING: none of those hosts match this engagement ({target}). The scope "
-                  "is left over\n"
-                  "         from a different engagement and EVERY capture for this one is being "
-                  "dropped.\n"
-                  f"         Fix it: `hacksor-proxy scope clear` then `hacksor-proxy scope add {target}`")
+        # Only warn when we actually know what this engagement is authorized
+        # for. Guessing it from the directory name produced confident false
+        # alarms, and a false alarm here is worse than silence: it tells the
+        # operator their captures are being dropped when they are not.
+        unmatched = hosts and not any(
+            h.lower() in t or t in h.lower() for t in hosts for h in scope)
+        if unmatched:
+            print(f"         WARNING: none of those hosts match this engagement's scope "
+                  f"({', '.join(hosts)}).\n"
+                  "         The list is left over from a different engagement and EVERY capture "
+                  "for this one\n"
+                  "         is being dropped. Fix it: `hacksor-proxy scope clear` then "
+                  f"`hacksor-proxy scope add {hosts[0]}`")
     else:
         print("scope:   (none) every host is captured")
     print(f"rules:   {rules_path()}")
@@ -744,7 +981,16 @@ def build_parser():
     p = argparse.ArgumentParser(prog="hacksor-proxy", description="Burp-style intercepting proxy toolkit (CLI).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    h = sub.add_parser("history", help="list captured flows with filters")
+    # Which engagement a read belongs to. `history` and `status` filter by the
+    # open engagement's hosts, and they used to find it from the process's cwd
+    # alone -- the MCP server is started wherever the harness likes, so in a
+    # tree of engagements that resolved to none of them and the filter quietly
+    # used the wrong set. Same flag, same meaning, as hacksor-findings.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--engagement",
+                        help="the engagement to read as, by directory (default: found from the cwd)")
+
+    h = sub.add_parser("history", parents=[common], help="list captured flows with filters")
     h.add_argument("--host"); h.add_argument("--method"); h.add_argument("--status")
     h.add_argument("--mime"); h.add_argument("--search", help="regex over url+headers+bodies")
     h.add_argument("--grep", help="regex that must match the response")
@@ -805,7 +1051,9 @@ def build_parser():
     c.set_defaults(fn=cmd_compare)
 
     sc = sub.add_parser("scope", help="restrict which hosts are logged")
-    sc.add_argument("op", choices=["list", "add", "clear"]); sc.add_argument("host", nargs="?")
+    sc.add_argument("op", choices=["list", "add", "clear", "gate"])
+    sc.add_argument("host", nargs="?", help="host for `add`")
+    sc.add_argument("--state", choices=["on", "off"], help="for `gate`: refuse out-of-scope requests")
     sc.set_defaults(fn=cmd_scope)
 
     mr = sub.add_parser("match-replace", help="auto-rewrite requests/responses in flight")
@@ -818,7 +1066,7 @@ def build_parser():
     for name, fn, help_ in (("start", cmd_start, "start the mitmdump proxy"),
                             ("stop", cmd_stop, "stop the proxy"),
                             ("status", cmd_status, "show proxy status + history location")):
-        sp = sub.add_parser(name, help=help_)
+        sp = sub.add_parser(name, parents=[common] if name == "status" else [], help=help_)
         if name == "start":
             sp.add_argument("--port", type=int)
         sp.set_defaults(fn=fn)

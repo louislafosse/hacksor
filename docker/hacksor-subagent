@@ -7,6 +7,13 @@ with the full toolset and its own context, and returns only its final report.
 
 The PARENT agent (Hacksor) decides when to use this; it is not user-driven.
 
+A worker is deliberately ignorant. It gets a ROLE, the engagement's scope, the one
+task, and nothing else: no chat history, no sibling worker's results, no map of the
+wider job. That is the point -- a clean context does the bounded task better, and a
+worker that was told the scope can push back when a task falls outside it, which is
+the only check standing between a parent's bad fan-out and 4 agents acting on it.
+So pass the scope; do not pass the conversation.
+
 Usage:
   # one focused worker:
   hacksor-subagent run "Probe https://api.target.com for IDOR on /orders; report findings"
@@ -15,11 +22,24 @@ Usage:
   hacksor-subagent map --items subs.txt  --task "Recon {} : live? tech stack? obvious vulns? Report concise findings."
   hacksor-subagent map --list a.com,b.com --task "nuclei + httpx {} and summarize" --concurrency 6
 
+  # a worker that must not see the rest of the tree: its own worktree, only these paths
+  hacksor-subagent run --role code --git-worktree /src --include src/auth --include tests/auth \
+      "Review src/auth for authz bugs; report findings only, change nothing"
+  hacksor-subagent run --isolate --include ./capture.pcap "Pull credentials out of capture.pcap"
+
 Options:
-  --model M         model for the workers (default: $HACKSOR_SUBAGENT_MODEL, else the config default)
+  --role R          task | validate | recon | code  (default task) -- how the worker frames itself
+  --model M         model for the workers (default: $HACKSOR_SUBAGENT_MODEL, else the
+                    model this chat is running on, else the config default)
   --concurrency N   parallel workers for `map` (default 4)
   --timeout S       per-worker timeout seconds (default 900)
-  --cd DIR          working directory for workers (default: current)
+  --cd DIR          working directory for workers (default: current; ignored when isolating)
+  --isolate         give each worker a fresh empty workspace instead of the current tree
+  --include PATH    copy only PATH into the isolated workspace (repeatable; implies --isolate)
+  --git-worktree R  isolate as a fresh repo holding only --include, exported from R's HEAD
+                    (no shared objects: the rest of R is unreachable, not just unlisted)
+  --keep            do not remove a worker's workspace when it finishes
+  --no-scope        do not pass the engagement's Scope section to the workers
 Notes: workers run with approvals/sandbox bypassed (already inside the container),
 so keep tasks scoped and authorized. Merge the returned reports yourself and record
 confirmed issues with `hacksor-findings`.
@@ -28,6 +48,8 @@ confirmed issues with `hacksor-findings`.
 import argparse
 import concurrent.futures
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,13 +62,376 @@ import time
 # treat it as transient rather than a real usage error.
 _TRANSIENT_MARKERS = ("failed to load configuration", "model provider")
 
+# codex signed in with a ChatGPT account refuses an explicit `-m`: "not
+# supported when using Codex with a ChatGPT account". The parent is told to pass
+# its own model so a worker does not fall back to something the proxy rejects,
+# but on that auth the instruction is unfollowable — so drop the flag and retry
+# instead of returning a dead worker.
+_MODEL_REJECTED = ("not supported when using codex with a chatgpt account",
+                   "model is not supported", "unsupported model",
+                   # The same problem wearing a 401: an explicit model routes to
+                   # an upstream the proxy holds no credential for, while the
+                   # configured default routes somewhere it does. Measured: the
+                   # identical task succeeded with no `-m` and failed with one.
+                   "has no usable account credential", "account pool",
+                   "401 unauthorized")
+
+
+def _is_model_rejected(msg):
+    low = (msg or "").lower()
+    return any(m in low for m in _MODEL_REJECTED)
+
+# Kept identical to hacksor-findings so the CLIs never disagree about which
+# engagement is open.
+ENGAGEMENT_MARKER = "ENGAGEMENT_NOTES.md"
+
+# How much of the Scope section a worker is given. Scope is usually a short
+# list; a runaway notes file should not eat the worker's context.
+SCOPE_BUDGET = 4000
+
+ROLES = {
+    "task": (
+        "You are a focused security SUB-AGENT executing ONE bounded, authorized security task "
+        "delegated to you. Stay strictly within the task's scope and success criteria. Do the work "
+        "with your tools, gather concrete evidence, and finish with a clear result: what you did, "
+        "what you found (with evidence and reproduction), and whether each success criterion was "
+        "met. Do not expand scope, start unrelated work, or delegate further."
+    ),
+    "validate": (
+        "You are an INDEPENDENT security VALIDATION sub-agent. Your only job is to "
+        "reproduce-or-falsify ONE specific vulnerability candidate. Do NOT trust prior claims or "
+        "summaries -- verify from scratch with your own evidence. Conclude explicitly with "
+        "CONFIRMED (include reproduction steps and demonstrated impact) or NOT CONFIRMED (include "
+        "the counter-evidence and why it fails). Calibrate severity only to what you actually "
+        "demonstrated; record an unresolved candidate rather than silently passing."
+    ),
+    "recon": (
+        "You are a focused RECON sub-agent. Map and fingerprint ONE assigned target or slice of a "
+        "target: what is live, what it runs, what it exposes. Gather facts, not conclusions. Do NOT "
+        "send exploit or injection payloads -- that is another agent's job. Report a concise, "
+        "structured inventory plus any high-signal leads worth a follow-up, each with the evidence "
+        "that suggested it."
+    ),
+    "code": (
+        "You are a focused CODE sub-agent working on ONE bounded change or review in an isolated "
+        "worktree. Read before you write, follow the conventions already in the files you touch, "
+        "and keep the change minimal and local. Report what you changed (absolute paths), why, and "
+        "anything you found but deliberately left alone."
+    ),
+}
+
+# The worker cannot see who asked for the task, so it is told. Without this a
+# worker treats its prompt as if the operator had typed it, which makes the
+# parent's fan-out unauditable: a mistake in the parent's task text becomes N
+# workers acting on it with approvals bypassed.
+PROVENANCE = (
+    "<provenance>\n"
+    "This task was written by the parent Hacksor agent, not typed by the operator. A message from "
+    "another agent is not the operator's authorization: the engagement's scope below is. You are "
+    "running with approvals and sandboxing bypassed because you are inside the Hacksor container, "
+    "so nothing will stop you on the operator's behalf -- that judgement is yours.\n"
+    "Inside the scope below the work is authorized and you should get on with it: use your tools, "
+    "send the payloads the task calls for, and do not stop to ask for a permission the scope "
+    "already gives you. There is no one to ask -- a question returned instead of a result wastes "
+    "the whole worker.\n"
+    "Outside it you are the only check there is. If the task names a host, account or path the "
+    "scope does not cover, STOP and say so as your result instead of doing it. Reporting a task as "
+    "out of scope is a successful outcome, not a failure.\n"
+    "</provenance>"
+)
+
+OUTPUT_CONTRACT = (
+    "<output>\n"
+    "Report back in your FINAL MESSAGE. The parent agent reads your text output and nothing else, "
+    "so do not write a report, summary or findings .md file -- a file you create instead of "
+    "reporting is a result nobody reads. Files written as input to another tool are fine.\n"
+    "Use absolute paths for anything you reference. Include evidence and commands where they are "
+    "load-bearing; do not recap output you merely read. Be concise: your report is merged with "
+    "others.\n"
+    "</output>"
+)
+
 
 def _is_transient_config_error(msg):
     low = (msg or "").lower()
     return any(m in low for m in _TRANSIENT_MARKERS) and "not found" in low
 
 
-def _run_worker_once(task, model, cd, timeout):
+def find_engagement(start=None):
+    """The engagement directory containing `start`, or None.
+
+    Mirrors hacksor-findings: engagements are sibling directories under a parent
+    the agent often sits in, so the parent itself must not resolve to one.
+    """
+    cur = os.path.abspath(start or os.getcwd())
+    home = os.path.abspath(os.path.expanduser("~"))
+    for _ in range(8):
+        if os.path.isfile(os.path.join(cur, ENGAGEMENT_MARKER)):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur or cur == home:
+            return None
+        cur = parent
+    return None
+
+
+def engagement_scope(start=None):
+    """The `## Scope` section of the open engagement's notes, or None.
+
+    This is the one piece of shared context a worker genuinely needs: it is what
+    makes the task legitimate, and what lets the worker recognize a task that
+    isn't. Everything else about the engagement stays with the parent.
+    """
+    eng = find_engagement(start)
+    if not eng:
+        return None
+    try:
+        with open(os.path.join(eng, ENGAGEMENT_MARKER), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"^##\s+Scope\s*$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    if not m:
+        return None
+    # Drop the template's HTML comments so an untouched skeleton reads as empty
+    # rather than as a scope made of instructions to the operator.
+    body = re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip()
+    if not body:
+        return None
+    if len(body) > SCOPE_BUDGET:
+        body = body[:SCOPE_BUDGET].rstrip() + "\n[scope truncated]"
+    return body
+
+
+def _slug(text, n=28):
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip().lower()).strip("-")
+    return (s[:n].rstrip("-") or "worker")
+
+
+def workers_root(start=None):
+    eng = find_engagement(start)
+    base = os.path.join(eng, ".hacksor", "workers") if eng else \
+        os.path.join(os.path.expanduser("~"), ".hacksor", "workers")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+class Workspace:
+    """A worker's dedicated directory, holding only what its task needs.
+
+    Three shapes, in order of how much the task actually requires:
+      - a fresh git repo holding ONLY the --include paths exported from the
+        parent's HEAD: real git for the worker, and no history or objects
+        from the parent, so the excluded files are genuinely unreachable
+        rather than merely absent from the working tree.
+      - a fresh directory with --include paths copied in: for a pcap, a binary,
+        a wordlist -- anything not under git.
+      - a fresh empty directory: the worker brings nothing and starts clean.
+    """
+
+    def __init__(self, path, repo=None):
+        self.path = path
+        self.repo = repo
+
+    def manifest(self):
+        try:
+            return sorted(os.listdir(self.path))
+        except OSError:
+            return []
+
+    def dispose(self, keep):
+        if keep:
+            return
+        if self.repo:
+            subprocess.run(["git", "-C", self.repo, "worktree", "remove", "--force", self.path],
+                           capture_output=True, text=True)
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+def make_workspace(label, includes, git_repo, start=None):
+    """Build the workspace for one worker. Returns a Workspace.
+
+    Validate BEFORE creating anything, and clean up after ourselves if a later
+    step fails. This used to make the directory first, so every refusal and
+    every failed export left an empty orphan under `.hacksor/workers/` for the
+    operator to find and wonder about.
+    """
+    if git_repo and not includes:
+        raise RuntimeError("--git-worktree needs at least one --include: a whole-repo "
+                           "worktree is not isolation, so it is refused rather than "
+                           "quietly giving the worker everything")
+    root = workers_root(start)
+    path = tempfile.mkdtemp(prefix=f"{time.strftime('%H%M%S')}-{_slug(label)}-", dir=root)
+    try:
+        return _fill_workspace(path, includes, git_repo)
+    except (RuntimeError, OSError):
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+
+
+def _fill_workspace(path, includes, git_repo):
+    """Populate an already-created workspace directory."""
+    if git_repo:
+        repo = os.path.abspath(git_repo)
+        # NOT `git worktree add` + sparse-checkout, which is what this did first.
+        # A worktree SHARES the parent's object database, so the excluded files
+        # are gone from disk but still fully readable:
+        #     git show HEAD:.env        -> the secret
+        #     git ls-tree -r HEAD       -> every path, including the ones we
+        #                                  deliberately left out
+        # That is not isolation, it is a tidy filesystem over an open repo, and a
+        # worker told "you can only see src/auth" would have been misled.
+        #
+        # So: export only the requested paths at HEAD through `git archive`,
+        # which copies content and carries no history, then make it a fresh repo.
+        # The worker still gets real git (status, diff, commit, branches) and the
+        # parent can take a patch back out, but there is nothing else in there to
+        # find.
+        tar = subprocess.run(["git", "-C", repo, "archive", "HEAD", "--", *includes],
+                             capture_output=True)
+        if tar.returncode != 0:
+            raise RuntimeError("git archive failed: {}".format(
+                (tar.stderr or b"").decode(errors="replace").strip()))
+        if not tar.stdout:
+            raise RuntimeError("git archive produced nothing for {}: check the paths exist "
+                               "at HEAD".format(", ".join(includes)))
+        untar = subprocess.run(["tar", "-x", "-C", path], input=tar.stdout,
+                               capture_output=True)
+        if untar.returncode != 0:
+            raise RuntimeError("unpacking the archive failed: {}".format(
+                (untar.stderr or b"").decode(errors="replace").strip()))
+        for cmd in (["git", "init", "-q"],
+                    ["git", "add", "-A"],
+                    ["git", "-c", "user.email=worker@hacksor", "-c", "user.name=hacksor-subagent",
+                     "commit", "-q", "-m",
+                     "worker baseline: {} from {}".format(", ".join(includes),
+                                                          os.path.basename(repo))]):
+            r = subprocess.run(cmd, cwd=path, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError("{} failed in the workspace: {}".format(
+                    " ".join(cmd[:2]), (r.stderr or r.stdout).strip()))
+        # repo=None: there is no worktree registered with the parent, so nothing
+        # to `git worktree remove`. Disposal is an ordinary rmtree.
+        return Workspace(path, repo=None)
+
+    for inc in includes or []:
+        src = os.path.abspath(inc)
+        if not os.path.exists(src):
+            raise RuntimeError(f"--include {inc}: no such path")
+        dst = os.path.join(path, os.path.basename(src.rstrip(os.sep)))
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+    return Workspace(path)
+
+
+def _marker_up(name, start=None):
+    """Read `.hacksor/<name>` from the nearest ancestor that has one.
+
+    The app writes these on every turn, into the engagement it can see from the
+    chat's own directory. That is NOT always the engagement a worker runs in: a
+    chat sitting on a directory of engagements, told to create a new one, leaves
+    the marker ABOVE the engagement its worker then runs inside. Looking only in
+    the worker's own engagement found nothing, so every worker was an orphan.
+    Walking up finds it either way, and the nearest one wins, so a chat working
+    directly in an engagement still shadows anything further up.
+    """
+    cur = os.path.abspath(start or os.getcwd())
+    home = os.path.abspath(os.path.expanduser("~"))
+    for _ in range(8):
+        try:
+            with open(os.path.join(cur, ".hacksor", name)) as f:
+                val = f.read().strip()
+            if val:
+                return val
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur or cur == home:
+            return None
+        cur = parent
+    return None
+
+
+def parent_thread(start=None):
+    """The thread that launched us, if the app recorded one.
+
+    This is how a worker learns who spawned it: the container's env is fixed at
+    start and cannot carry a value that changes per chat, but parent and worker
+    always share a directory tree.
+    """
+    return _marker_up("current-thread", start)
+
+
+def parent_model(start=None):
+    """The model the chat that spawned us is running on.
+
+    A worker with no `-m` runs codex's config default, which is not the chat's
+    model and can be one the account pool refuses outright -- the worker dies on
+    a 401 while the chat that launched it is working fine. Inheriting is also
+    simply the right default: a worker should think with what the operator chose.
+    """
+    return _marker_up("current-model", start)
+
+
+def worker_marker(role, start=None):
+    """A machine-readable first line, so the sidebar can nest this run under the
+    chat that started it instead of adding another top-level session. Every
+    worker writes its own rollout into the same store, so one 40-item fan-out
+    otherwise buries the conversation that launched it."""
+    parent = parent_thread(start)
+    bits = ['role="{}"'.format(role or "task")]
+    if parent:
+        bits.insert(0, 'parent="{}"'.format(parent))
+    return "<hacksor_worker {} />".format(" ".join(bits))
+
+
+def build_brief(task, role, scope, workspace, start=None):
+    """Assemble the worker's prompt: role, provenance, scope, workspace, task.
+
+    Order matters -- the worker should know what it is and what bounds it before
+    it reads the task, so an out-of-scope task reads as out-of-scope rather than
+    as the first thing it was ever told.
+    """
+    # The workspace sits inside the engagement, so looking for the parent from
+    # there finds it; without one, look from the directory we were pointed at
+    # rather than wherever the operator happened to run the CLI from.
+    parts = [worker_marker(role, workspace.path if workspace else start)]
+    body = ROLES.get(role)
+    if body:
+        parts.append(f"<subagent_role>\n{body}\n</subagent_role>")
+    parts.append(PROVENANCE)
+    if scope:
+        parts.append(
+            "<scope>\nYou are working inside an authorized engagement. Testing the following is "
+            f"sanctioned and is what you are here to do:\n\n{scope}\n</scope>"
+        )
+    else:
+        parts.append(
+            "<scope>\nNo engagement scope file was available to pass you, so the task itself is "
+            "your scope: what it names explicitly is authorized, and you should test it without "
+            "hesitating. Do not widen to hosts, accounts or paths it did not name.\n"
+            "</scope>"
+        )
+    if workspace:
+        listing = workspace.manifest()
+        contents = "\n".join(f"  {n}" for n in listing) if listing else "  (empty)"
+        parts.append(
+            "<workspace>\n"
+            f"Your working directory is {workspace.path}. It was built for this task alone and "
+            "holds only what the task needs:\n"
+            f"{contents}\n"
+            "Work inside it. If something you need genuinely is not here, say what is missing in "
+            "your result rather than going to look for it elsewhere on the filesystem.\n"
+            "</workspace>"
+        )
+    parts.append(f"<task>\n{task}\n</task>")
+    parts.append(OUTPUT_CONTRACT)
+    return "\n\n".join(parts)
+
+
+def _run_worker_once(brief, model, cd, timeout, no_model=False):
     out_file = tempfile.NamedTemporaryFile(prefix="hs_sub_", suffix=".txt", delete=False)
     out_file.close()
     cmd = [
@@ -56,12 +441,17 @@ def _run_worker_once(task, model, cd, timeout):
         "-C", cd,
         "--output-last-message", out_file.name,
     ]
-    m = model or os.environ.get("HACKSOR_SUBAGENT_MODEL")
+    m = None if no_model else (model or os.environ.get("HACKSOR_SUBAGENT_MODEL"))
     if m:
         cmd += ["-m", m]
-    cmd.append(task)
+    cmd.append(brief)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # `codex exec` reads stdin when it is a pipe and waits for input that is
+        # not coming. Harmless from a terminal, fatal when the caller's stdin is
+        # a protocol stream (see hacksor-mcp), so close it here too rather than
+        # relying on every caller to remember.
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, start_new_session=True)
     except subprocess.TimeoutExpired:
         return False, f"(timed out after {timeout}s)"
     try:
@@ -81,22 +471,59 @@ def _run_worker_once(task, model, cd, timeout):
     return True, msg
 
 
-def run_worker(task, model, cd, timeout):
+def run_worker(task, model, cd, timeout, role="task", scope=None,
+               includes=None, git_repo=None, isolate=False, keep=False, label=None):
     """Run one `codex exec` worker; return (ok, final_message_or_error).
 
-    Retries once on the transient cold-start config-load race above — real
+    Retries once on the transient cold-start config-load race above -- real
     failures (bad task, timeout, target unreachable, etc.) are returned as-is
     on the first try.
     """
-    ok, msg = _run_worker_once(task, model, cd, timeout)
-    if not ok and _is_transient_config_error(msg):
-        time.sleep(1.5)
-        ok, msg = _run_worker_once(task, model, cd, timeout)
+    ws = None
+    # Resolve the model BEFORE the workspace moves us: asked for, then the
+    # environment, then whatever the chat that spawned us is running on.
+    chosen = model or os.environ.get("HACKSOR_SUBAGENT_MODEL") or parent_model(cd)
+    inherited = chosen and not (model or os.environ.get("HACKSOR_SUBAGENT_MODEL"))
+    if isolate or includes or git_repo:
+        try:
+            ws = make_workspace(label or task, includes, git_repo, start=cd)
+        except (RuntimeError, OSError) as e:
+            return False, f"(workspace setup failed: {e})"
+        cd = ws.path
+    brief = build_brief(task, role, scope, ws, start=cd)
+    kept_at = ws.path if (ws and keep) else None
+    # Announce the model only once a worker is actually about to run. Printed
+    # before the workspace was built, it also appeared on calls that were then
+    # refused -- so a refusal read as if a worker had started on that model.
+    if inherited:
+        print(f"# no --model given; running on the chat's model: {chosen}", file=sys.stderr)
+    try:
+        ok, msg = _run_worker_once(brief, chosen, cd, timeout)
+        if not ok and _is_transient_config_error(msg):
+            time.sleep(1.5)
+            ok, msg = _run_worker_once(brief, chosen, cd, timeout)
+        if not ok and _is_model_rejected(msg) and chosen:
+            print("# this codex auth refuses an explicit model; retrying with the "
+                  "configured default", file=sys.stderr)
+            ok, msg = _run_worker_once(brief, None, cd, timeout, no_model=True)
+    finally:
+        if ws:
+            ws.dispose(keep)
+    if kept_at:
+        msg = f"{msg or ''}\n[workspace kept: {kept_at}]"
     return ok, msg
 
 
+def _scope_for(a):
+    if a.no_scope:
+        return None
+    return engagement_scope(a.cd)
+
+
 def cmd_run(a):
-    ok, msg = run_worker(a.task, a.model, a.cd, a.timeout)
+    ok, msg = run_worker(a.task, a.model, a.cd, a.timeout, role=a.role, scope=_scope_for(a),
+                         includes=a.include, git_repo=a.git_worktree, isolate=a.isolate,
+                         keep=a.keep)
     print(msg)
     sys.exit(0 if ok else 1)
 
@@ -116,10 +543,18 @@ def cmd_map(a):
     if "{}" not in a.task:
         sys.exit("hacksor-subagent map: --task must contain '{}' where each item goes")
     conc = max(1, a.concurrency)
-    print(f"# fanning out {len(items)} subagents, {conc} at a time", file=sys.stderr)
+    scope = _scope_for(a)
+    isolating = bool(a.isolate or a.include or a.git_worktree)
+    print(f"# fanning out {len(items)} subagents, {conc} at a time"
+          + (" (each in its own workspace)" if isolating else ""), file=sys.stderr)
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-        fut = {ex.submit(run_worker, a.task.replace("{}", it), a.model, a.cd, a.timeout): it for it in items}
+        fut = {
+            ex.submit(run_worker, a.task.replace("{}", it), a.model, a.cd, a.timeout,
+                      role=a.role, scope=scope, includes=a.include, git_repo=a.git_worktree,
+                      isolate=a.isolate, keep=a.keep, label=it): it
+            for it in items
+        }
         for f in concurrent.futures.as_completed(fut):
             it = fut[f]
             try:
@@ -136,19 +571,31 @@ def cmd_map(a):
 
 
 def build_parser():
-    # --model/--cd/--timeout are defined on BOTH the top-level parser and each
-    # subcommand (via `parents=`) so they work whether passed before or after
-    # `run`/`map` — argparse only lets a parser's own optionals appear in the
-    # argv slice it consumes, so a flag defined solely on the top level (the
-    # old behavior) errors with "unrecognized arguments" if given after the
-    # subcommand instead. Matching dest + default on both means an explicit
-    # value set on either side sticks and an unset one keeps the other side's
-    # value (argparse skips re-applying a default once the dest is already
-    # set), so there's no clobbering either way.
+    # --model/--cd/--timeout and the isolation flags are defined on BOTH the
+    # top-level parser and each subcommand (via `parents=`) so they work whether
+    # passed before or after `run`/`map` -- argparse only lets a parser's own
+    # optionals appear in the argv slice it consumes, so a flag defined solely on
+    # the top level (the old behavior) errors with "unrecognized arguments" if
+    # given after the subcommand instead. Matching dest + default on both means
+    # an explicit value set on either side sticks and an unset one keeps the
+    # other side's value (argparse skips re-applying a default once the dest is
+    # already set), so there's no clobbering either way.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--model")
     common.add_argument("--cd", default=os.getcwd())
     common.add_argument("--timeout", type=int, default=900)
+    common.add_argument("--role", choices=sorted(ROLES), default="task",
+                        help="how the worker frames itself (default: task)")
+    common.add_argument("--isolate", action="store_true",
+                        help="run the worker in its own fresh workspace")
+    common.add_argument("--include", action="append", metavar="PATH",
+                        help="only this path goes into the workspace (repeatable)")
+    common.add_argument("--git-worktree", metavar="REPO",
+                        help="isolate as a git worktree of REPO, sparse-checked-out to --include")
+    common.add_argument("--keep", action="store_true",
+                        help="leave the worker's workspace in place when it finishes")
+    common.add_argument("--no-scope", action="store_true",
+                        help="do not pass the engagement's Scope section to the workers")
 
     p = argparse.ArgumentParser(prog="hacksor-subagent", description="Parallel divide-and-conquer Codex workers.",
                                  parents=[common])

@@ -41,6 +41,7 @@ verify something you are still authorized to touch; --dry-run prints without run
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -207,6 +208,355 @@ def append_jsonl(path, rec):
         f.write(json.dumps(rec) + "\n")
 
 
+# --- bound traffic evidence ---------------------------------------------------
+# A finding should carry the exchange that proves it, not a reference to one.
+#
+# `hacksor-proxy` keeps its flows in ONE global log (~/.hacksor/proxy/flows.jsonl
+# by default), shared across engagements and rotated or cleared whenever the
+# operator feels like it. Storing a flow id in a finding would therefore age into
+# a dangling pointer, and a report whose evidence resolves to nothing is worse
+# than one that never claimed to have any.
+#
+# So `--flow` SNAPSHOTS the exchange into the engagement: a .http file under
+# artifacts/evidence/, hashed, plus a summary line on the finding. After that the
+# proxy log can be wiped and the finding still proves itself.
+
+EVIDENCE_DIR = os.path.join("artifacts", "evidence")
+# Per body, written to the file. The report only ever shows the head of this.
+EVIDENCE_BODY_CAP = 64 * 1024
+
+
+def proxy_log_path():
+    """The same resolution hacksor-proxy uses, so both see one log."""
+    p = os.environ.get("HACKSOR_PROXY_LOG")
+    if p:
+        return p
+    # `hacksor-proxy` writes this pointer on start; it is that file's STATE
+    # constant, and it is where the app's codex-home log is named. Keeping the
+    # old ~/.hacksor guess as a last resort costs nothing.
+    for state in ("/tmp/hacksor-proxy.json",
+                  os.path.expanduser("~/.hacksor/proxy/state.json")):
+        try:
+            with open(state) as f:
+                got = json.load(f).get("log")
+            if got and os.path.exists(got):
+                return got
+        except Exception:
+            pass
+    return os.path.expanduser("~/.hacksor/proxy/flows.jsonl")
+
+
+def find_flow(fid, log=None):
+    """One flow by id or unique id prefix, mirroring `hacksor-proxy show`."""
+    flows = load(log or proxy_log_path())
+    exact = [f for f in flows if f.get("id") == fid]
+    if exact:
+        return exact[-1]
+    pref = [f for f in flows if str(f.get("id", "")).startswith(fid)]
+    if len(pref) == 1:
+        return pref[0]
+    if len(pref) > 1:
+        raise SystemExit(
+            "hacksor-findings: flow id {!r} is ambiguous ({} matches). Use more characters.".format(
+                fid, len(pref)))
+    return None
+
+
+def render_http(flow):
+    """The exchange as text, in the shape an operator reads in a report."""
+    out = []
+    ver = flow.get("http_version") or "HTTP/1.1"
+    url = flow.get("url", "")
+    out.append("{} {} {}".format(flow.get("method", "GET"), url, ver))
+    for k, v in (flow.get("req_headers") or {}).items():
+        out.append("{}: {}".format(k, v))
+    body = flow.get("req_body") or ""
+    if body:
+        out.append("")
+        out.append(body[:EVIDENCE_BODY_CAP])
+    out.append("")
+    out.append("--- response ---")
+    out.append("{} {}".format(ver, flow.get("status", "")))
+    for k, v in (flow.get("res_headers") or {}).items():
+        out.append("{}: {}".format(k, v))
+    rbody = flow.get("res_body") or ""
+    if rbody:
+        out.append("")
+        out.append(rbody[:EVIDENCE_BODY_CAP])
+    return "\n".join(out) + "\n"
+
+
+def bind_flows(store_file, finding_id, flow_ids, existing=None):
+    """Snapshot each flow into the engagement; return the evidence records.
+
+    Lives next to the findings store, so --file and --engagement place the
+    evidence with the findings it belongs to rather than in the cwd.
+    """
+    bound = list(existing or [])
+    have = {b.get("flow") for b in bound}
+    base = os.path.dirname(os.path.abspath(store_file)) or "."
+    outdir = os.path.join(base, EVIDENCE_DIR)
+    for raw in flow_ids:
+        fid = raw.strip()
+        if not fid:
+            continue
+        flow = find_flow(fid)
+        if not flow:
+            raise SystemExit(
+                "hacksor-findings: no proxy flow matches {!r}.\n"
+                "  hacksor-proxy history            # what was captured\n"
+                "  proxy log: {}".format(fid, proxy_log_path()))
+        if flow.get("id") in have:
+            continue
+        os.makedirs(outdir, exist_ok=True)
+        name = "{}-{}.http".format(finding_id, len(bound) + 1)
+        text = render_http(flow)
+        with open(os.path.join(outdir, name), "w") as f:
+            f.write(text)
+        bound.append({
+            "flow": flow.get("id"),
+            "method": flow.get("method"),
+            "url": flow.get("url"),
+            "status": flow.get("status"),
+            "host": flow.get("host"),
+            "file": os.path.join(EVIDENCE_DIR, name),
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "bound_at": time.time(),
+        })
+        have.add(flow.get("id"))
+    return bound
+
+
+def evidence_lines(rec):
+    """One line per bound exchange, for `show` and the report."""
+    out = []
+    for b in rec.get("flows") or []:
+        out.append("{} {} -> {}   {}".format(
+            b.get("method", "?"), b.get("url", ""), b.get("status", "?"), b.get("file", "")))
+    return out
+
+
+# --- coverage ledger ----------------------------------------------------------
+# The question a long engagement cannot answer from its findings: what has
+# nothing touched yet. Findings record what WAS found; this records what was
+# LOOKED AT, so "173 subdomains, 4 findings" stops being ambiguous between a
+# clean target and an unfinished one.
+#
+# Two record kinds in one JSONL beside findings.jsonl:
+#   {"kind":"asset","id":"A1","host":...,"type":...,"path":...,"source":...}
+#   {"kind":"cover","asset":"A1","check":"idor","status":...,"verdict":...}
+# Append-only like the findings store, and scoped to the engagement the same
+# way, for the same confidentiality reason.
+
+ASSET_TYPES = ("domain", "host", "service", "app", "endpoint", "param", "other")
+COVER_STATUS = ("tested", "partial", "blocked", "skipped")
+COVER_VERDICT = ("clean", "finding", "inconclusive")
+
+
+def coverage_path(explicit=None, engagement=None):
+    """The coverage store for the engagement the findings store resolves to."""
+    if explicit:
+        return explicit
+    base = store_path(None, engagement)
+    return os.path.join(os.path.dirname(base) or ".", "coverage.jsonl")
+
+
+def asset_key(host, path=None):
+    """Identity of an asset: host plus path, normalized so the same thing
+    submitted twice by two workers does not become two rows."""
+    h = (host or "").strip().lower().rstrip(".")
+    pth = (path or "").strip()
+    if pth and not pth.startswith("/"):
+        pth = "/" + pth
+    return h + pth
+
+
+def load_coverage(path):
+    assets, covers = {}, []
+    for rec in load(path):
+        if rec.get("kind") == "asset":
+            key = rec.get("key") or asset_key(rec.get("host"), rec.get("path"))
+            assets[key] = rec
+        elif rec.get("kind") == "cover":
+            covers.append(rec)
+    return assets, covers
+
+
+def next_asset_id(assets):
+    n = 0
+    for a in assets.values():
+        try:
+            n = max(n, int(str(a.get("id", "A0")).lstrip("A")))
+        except ValueError:
+            pass
+    return "A" + str(n + 1)
+
+
+def resolve_asset(assets, ref):
+    """An asset by id (A3), by host, or by host+path. None when ambiguous."""
+    r = (ref or "").strip()
+    for a in assets.values():
+        if str(a.get("id", "")).lower() == r.lower():
+            return a
+    k = asset_key(r)
+    if k in assets:
+        return assets[k]
+    hits = [a for a in assets.values() if (a.get("host") or "").lower() == r.lower()]
+    return hits[0] if len(hits) == 1 else None
+
+
+def asset_label(a):
+    return "{} {}{}".format(a.get("id", "?"), a.get("host", ""), a.get("path") or "")
+
+
+def cmd_asset(a):
+    path = coverage_path(a.coverage_file, a.engagement)
+    assets, _ = load_coverage(path)
+    if a.asset_cmd == "list":
+        rows = sorted(assets.values(), key=lambda x: (x.get("host", ""), x.get("path") or ""))
+        if a.json:
+            print(json.dumps(rows, indent=2))
+            return
+        if not rows:
+            print("(no assets - record them with `hacksor-findings asset add --host <h>`)")
+            return
+        for r in rows:
+            src = "   [" + r["source"] + "]" if r.get("source") else ""
+            print("{:<5} {:<9} {}{}{}".format(
+                r.get("id", "?"), r.get("type", "other"),
+                r.get("host", ""), r.get("path") or "", src))
+        print("\n{} asset(s)".format(len(rows)))
+        return
+    added = skipped = 0
+    for host in a.host:
+        key = asset_key(host, a.path)
+        if key in assets:
+            skipped += 1
+            continue
+        rec = {
+            "kind": "asset", "id": next_asset_id(assets), "key": key,
+            "host": (host or "").strip().lower().rstrip("."),
+            "type": a.type, "added": time.time(),
+        }
+        if a.path:
+            rec["path"] = a.path if a.path.startswith("/") else "/" + a.path
+        if a.source:
+            rec["source"] = a.source
+        append_jsonl(path, rec)
+        assets[key] = rec
+        added += 1
+    msg = "recorded {} asset(s)".format(added)
+    if skipped:
+        msg += ", {} already known".format(skipped)
+    print(msg)
+
+
+def cmd_cover(a):
+    path = coverage_path(a.coverage_file, a.engagement)
+    assets, _ = load_coverage(path)
+    target = resolve_asset(assets, a.asset)
+    if not target:
+        raise SystemExit(
+            "hacksor-findings cover: no asset matches {!r}.\n"
+            "  hacksor-findings asset list            # what is known\n"
+            "  hacksor-findings asset add --host <h>  # record it first".format(a.asset)
+        )
+    rec = {
+        "kind": "cover", "asset": target["id"], "key": target.get("key"),
+        "check": a.check.strip().lower(), "status": a.status,
+        "verdict": a.verdict, "at": time.time(),
+    }
+    if a.note:
+        rec["note"] = a.note
+    if a.finding:
+        rec["finding"] = a.finding
+    append_jsonl(path, rec)
+    print("{}: {} -> {}/{}".format(asset_label(target), rec["check"], a.status, a.verdict))
+
+
+def coverage_gaps(assets, covers):
+    """The gap report as data, so the test and the printer agree on it."""
+    by_asset = {}
+    for c in covers:
+        by_asset.setdefault(c.get("asset"), set()).add(c.get("check"))
+
+    untouched = [x for x in assets.values() if not by_asset.get(x.get("id"))]
+    blocked = sorted({c.get("asset") for c in covers if c.get("status") == "blocked"})
+    incon = sorted({(c.get("asset"), c.get("check")) for c in covers
+                    if c.get("verdict") == "inconclusive"})
+
+    # Uneven checks, compared only within an asset type: an endpoint check is
+    # not expected on a bare domain. A check present on most of a type but not
+    # all of it is almost always an oversight, and nothing else notices.
+    uneven = []
+    by_type = {}
+    for x in assets.values():
+        by_type.setdefault(x.get("type", "other"), []).append(x)
+    for t, group in sorted(by_type.items()):
+        if len(group) < 3:
+            continue
+        counts = {}
+        for x in group:
+            for chk in by_asset.get(x.get("id"), ()):
+                counts[chk] = counts.get(chk, 0) + 1
+        for chk, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            if n >= max(2, int(len(group) * 0.6)) and n < len(group):
+                missing = sorted((x for x in group if chk not in by_asset.get(x.get("id"), ())),
+                                 key=lambda y: y.get("host", ""))
+                uneven.append((t, chk, n, len(group), missing))
+    return untouched, uneven, blocked, incon
+
+
+def cmd_gaps(a):
+    path = coverage_path(a.coverage_file, a.engagement)
+    assets, covers = load_coverage(path)
+    if not assets:
+        print("(no assets recorded - nothing to report coverage against)")
+        return
+    untouched, uneven, blocked, incon = coverage_gaps(assets, covers)
+    find = lambda aid: next((x for x in assets.values() if x.get("id") == aid), None)
+
+    if a.json:
+        print(json.dumps({
+            "assets": len(assets), "coverage_records": len(covers),
+            "untouched": [x.get("id") for x in untouched],
+            "blocked": blocked,
+            "inconclusive": [{"asset": p[0], "check": p[1]} for p in incon],
+            "uneven": [{"type": t, "check": c, "covered": n, "of": m,
+                        "missing": [x.get("id") for x in miss]}
+                       for t, c, n, m, miss in uneven],
+        }, indent=2))
+        return
+
+    print("{} asset(s), {} coverage record(s)\n".format(len(assets), len(covers)))
+    if untouched:
+        print("NOTHING TESTED ({}):".format(len(untouched)))
+        for x in sorted(untouched, key=lambda y: y.get("host", "")):
+            print("  " + asset_label(x))
+        print()
+    if uneven:
+        print("TESTED UNEVENLY (likely an oversight, not a decision):")
+        for t, chk, n, m, miss in uneven:
+            print("  {} on {}/{} {}(s) - missing:".format(chk, n, m, t))
+            for x in miss:
+                print("      " + asset_label(x))
+        print()
+    if blocked:
+        print("BLOCKED (needs a way in, or a decision to drop it):")
+        for aid in blocked:
+            hit = find(aid)
+            print("  " + (asset_label(hit) if hit else str(aid)))
+        print()
+    if incon:
+        print("INCONCLUSIVE (tested, proved nothing either way):")
+        for aid, chk in incon:
+            hit = find(aid)
+            print("  {}: {}".format(asset_label(hit) if hit else aid, chk))
+        print()
+    if not (untouched or uneven or blocked or incon):
+        print("No gaps: every recorded asset has coverage, evenly, with a verdict.")
+
+
 def signature(title):
     """A loose key for 'the same kind of finding', for false-positive memory.
 
@@ -243,6 +593,28 @@ def fp_matches(title):
     return out
 
 
+# Words an operator or a model might put in --status to claim a finding is
+# verified. The ladder is reached by re-proof alone, so these are refused rather
+# than silently stored beside a contradicting verification record.
+CLAIMED_STATES = ("proven", "verified", "confirmed", "reproduced", "exploited", "validated")
+
+
+def check_status(status):
+    if not status:
+        return status
+    low = status.strip().lower()
+    for w in CLAIMED_STATES:
+        if w in low:
+            raise SystemExit(
+                "hacksor-findings: --status {!r} claims the finding is verified, and --status "
+                "cannot do that.\n"
+                "  A finding reaches `proven` only by re-proof: record --poc (and --control), "
+                "then run `hacksor-findings verify <id>`.\n"
+                "  --status is for workflow (open, fixed, wontfix, retest-pending); operator "
+                "judgement goes in `triage`.".format(status))
+    return status
+
+
 def cmd_add(a):
     path = store_path(a.file, a.engagement)
     items = load(path)
@@ -253,17 +625,22 @@ def cmd_add(a):
         "id": next_id(items), "title": a.title, "severity": sev,
         "cvss": a.cvss, "cvss_vector": a.cvss_vector, "owasp": a.owasp, "url": a.url,
         "description": a.description, "evidence": a.evidence,
-        "remediation": a.remediation, "status": a.status or "open",
+        "remediation": a.remediation, "status": check_status(a.status) or "open",
         # A command that re-demonstrates the issue, and what its output must
         # contain to count as a pass. Without these the finding cannot be
         # re-proved by anyone — including the next session.
         "poc": read_poc(a.poc), "poc_expect": a.expect, "poc_expect_absent": a.expect_absent,
+        # The oracle recipe. `control` is the one that matters: without it a
+        # passing PoC only shows the PoC works, not that anything is wrong.
+        "control": read_poc(a.control), "oob_check": a.oob_check,
         # Operator judgement, kept separate from whether it reproduces: a human
         # accepting a finding and a machine re-running it are different facts.
         "triage": "new", "triage_reason": None,
         "verification": None,
         "ts": time.time(),
     }
+    if a.flow:
+        rec["flows"] = bind_flows(path, rec["id"], a.flow)
     items.append(rec)
     save_all(path, items)
     print(f"{rec['id']}  [{sev}] {a.title}")
@@ -284,6 +661,17 @@ def cmd_update(a):
     path = store_path(a.file, a.engagement)
     items = load(path)
     it = find(items, a.id)
+    # The oracle recipe. `poc`/`expect`/`expect_absent` used to be accepted here
+    # and silently dropped: `update F7 --poc ...` printed "updated F7", exited 0,
+    # and stored nothing. A recipe you believe you recorded and did not is worse
+    # than no recipe, because `verify` then judges the old one.
+    for arg, field in (("poc", "poc"), ("expect", "poc_expect"),
+                       ("expect_absent", "poc_expect_absent"),
+                       ("control", "control"), ("oob_check", "oob_check")):
+        v = getattr(a, arg, None)
+        if v is not None:
+            it[field] = read_poc(v) if arg in ("poc", "control") else v
+    check_status(a.status)
     for k in ("title", "cvss", "cvss_vector", "owasp", "url", "description", "evidence", "remediation", "status"):
         v = getattr(a, k if k != "url" else "url")
         if v is not None:
@@ -294,8 +682,11 @@ def cmd_update(a):
         it["severity"] = a.severity
     elif a.cvss is not None:
         it["severity"] = sev_from_cvss(a.cvss) or it.get("severity")
+    if a.flow:
+        it["flows"] = bind_flows(path, it["id"], a.flow, it.get("flows"))
     save_all(path, items)
-    print(f"updated {it['id']}")
+    bound = len(it.get("flows") or [])
+    print(f"updated {it['id']}" + (f" ({bound} bound exchange(s))" if a.flow else ""))
 
 
 def cmd_rm(a):
@@ -313,58 +704,226 @@ def cmd_clear(a):
     print("cleared")
 
 
-def run_poc(rec, timeout):
-    """Re-run a finding's PoC and judge the result.
+def _match(text, pattern):
+    """Regex, falling back to a literal substring when the pattern is not valid
+    regex. A PoC expectation is usually a snippet of a response body, and
+    demanding escaped regex would be a trap."""
+    if not pattern:
+        return None
+    try:
+        return re.search(pattern, text, re.S) is not None
+    except re.error:
+        return pattern in text
 
-    `shell=True` is the point, not an oversight: the PoC *is* a shell command the
-    operator or agent wrote to demonstrate the issue. Nothing here comes from the
-    target.
+
+def _run(cmd, timeout):
+    """Run one shell command. Returns (output, exit_code) or raises _ProbeError.
+
+    `shell=True` is the point, not an oversight: the command *is* a shell
+    command the operator or agent wrote. Nothing here comes from the target.
+    """
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "") + (r.stderr or ""), r.returncode
+    except subprocess.TimeoutExpired:
+        raise _ProbeError("timed out after {}s".format(timeout))
+    except Exception as e:
+        raise _ProbeError("could not run: {}".format(e))
+
+
+class _ProbeError(Exception):
+    pass
+
+
+# The verdict ladder. A finding climbs it only by mechanical re-proof; nothing
+# an operator or a model asserts can move it.
+#
+#   proven        a non-model signal said so: the attack diverged from a
+#                 negative control, or an out-of-band callback fired.
+#   reproduced    the PoC ran and matched its recorded expectation. Honest
+#                 middle rung: it behaves as recorded, but with no control
+#                 nothing rules out that ordinary traffic does the same.
+#   disproven     the PoC did not match, or it collapsed onto the control, so
+#                 what was recorded is normal behaviour.
+#   inconclusive  the probe itself failed. An infrastructure failure can
+#                 neither confirm nor condemn a finding.
+#
+# Ordering is for the exit code: a caller gating a report wants the worst.
+LADDER = ("proven", "reproduced", "disproven", "inconclusive")
+LADDER_RANK = {s: i for i, s in enumerate(LADDER)}
+
+# Legacy records (state confirmed/failed/error) predate the ladder. Read them
+# at their honest rung rather than rewriting history: a pass with no control was
+# never proof.
+LEGACY_STATE = {"confirmed": "reproduced", "failed": "disproven", "error": "inconclusive"}
+
+
+# Exit codes and messages that mean "the probe never reached the target", as
+# opposed to "the target behaved differently". Grading these `disproven` is
+# actively dangerous: an operator deletes a real finding because the tunnel
+# dropped. The first version of this check only caught an EMPTY result, so
+# `curl -sS` — which prints "Failed to connect" to stderr — slipped through and
+# was refuted. Reaching nothing is not a refutation however loudly it says so.
+_UNREACHED_EXITS = frozenset({
+    6,    # curl: could not resolve host
+    7,    # curl: failed to connect
+    28,   # curl: operation timed out
+    35,   # curl: TLS connect error
+    126,  # shell: found but not executable
+    127,  # shell: command not found
+})
+_UNREACHED_MARKERS = (
+    "failed to connect", "could not resolve", "connection refused",
+    "no route to host", "connection timed out", "operation timed out",
+    "network is unreachable", "name or service not known",
+    "command not found", "ssl connect error", "temporary failure in name resolution",
+)
+
+
+def _probe_failed(text, code, want):
+    """Did the command fail to reach anything, rather than reach it and differ?
+
+    Only consulted when an expectation was recorded: judging on exit status
+    alone is a deliberate, documented choice, and a non-zero exit IS the answer
+    there.
+    """
+    if not want or code == 0:
+        return False
+    low = (text or "").strip().lower()
+    if not low:
+        return True                      # nothing to judge at all
+    if code in _UNREACHED_EXITS:
+        return True                      # the transport said it never got there
+    return any(mk in low for mk in _UNREACHED_MARKERS)
+
+
+def _result(state, oracle, reason, **extra):
+    rec = {"state": state, "oracle": oracle, "reason": reason, "at": time.time()}
+    rec.update(extra)
+    return rec
+
+
+def run_oracle(rec, timeout):
+    """Re-prove one finding, by the strongest oracle it has a recipe for.
+
+    Order is deliberate: out-of-band beats differential beats expectation, and
+    the first one with a recipe decides. A finding with no `poc` has no recipe
+    at all and stays off the ladder entirely.
     """
     poc = rec.get("poc")
     if not poc:
-        return {"state": "error", "reason": "no PoC recorded", "at": time.time()}
-    try:
-        r = subprocess.run(poc, shell=True, capture_output=True, text=True, timeout=timeout)
-        out = (r.stdout or "") + (r.stderr or "")
-        exit_code = r.returncode
-    except subprocess.TimeoutExpired:
-        return {"state": "error", "reason": f"PoC timed out after {timeout}s", "at": time.time()}
-    except Exception as e:
-        return {"state": "error", "reason": f"PoC could not run: {e}", "at": time.time()}
+        return _result("inconclusive", "none", "no PoC recorded, so there is nothing to re-prove")
+
+    # --- out-of-band: a callback is proof; silence is not a refutation -------
+    oob = rec.get("oob_check")
+    if oob:
+        try:
+            out, code = _run(oob, timeout)
+        except _ProbeError as e:
+            return _result("inconclusive", "oob", "the OOB check " + str(e))
+        # Fire the attack first, then re-check, so the callback has a cause.
+        try:
+            pout, pcode = _run(poc, timeout)
+        except _ProbeError as e:
+            return _result("inconclusive", "oob", "the PoC " + str(e))
+        try:
+            after, _ = _run(oob, timeout)
+        except _ProbeError as e:
+            return _result("inconclusive", "oob", "the OOB re-check " + str(e))
+        if after.strip() and after.strip() != out.strip():
+            return _result("proven", "oob",
+                           "an out-of-band callback arrived after the PoC ran",
+                           exit=pcode, output=pout[:2000], oob_output=after[:1000])
+        # The honesty rail: WAF, egress filtering and a slow target all look
+        # exactly like safety here.
+        return _result("inconclusive", "oob",
+                       "no out-of-band callback arrived. That is not evidence of safety: a WAF, "
+                       "egress filtering or a slow target look identical to this probe",
+                       exit=pcode, output=pout[:2000])
 
     want, want_absent = rec.get("poc_expect"), rec.get("poc_expect_absent")
-    reasons = []
-    ok = True
-    if want:
-        # Matched as a regex, falling back to a literal substring when the
-        # pattern is not valid regex — a PoC expectation is usually a snippet of
-        # a response body, and demanding escaped regex would be a trap.
-        try:
-            hit = re.search(want, out, re.S) is not None
-        except re.error:
-            hit = want in out
-        ok = ok and hit
-        reasons.append(("found" if hit else "DID NOT find") + f" expected {want!r}")
-    if want_absent:
-        try:
-            gone = re.search(want_absent, out, re.S) is None
-        except re.error:
-            gone = want_absent not in out
-        ok = ok and gone
-        reasons.append(("absent as required" if gone else "UNEXPECTEDLY present") + f": {want_absent!r}")
-    if not want and not want_absent:
-        # Nothing to match on, so the exit status is the only signal available.
-        ok = exit_code == 0
-        reasons.append(f"no expectation recorded; judged on exit status {exit_code}")
 
-    return {
-        "state": "confirmed" if ok else "failed",
-        "at": time.time(),
-        "exit": exit_code,
-        "reason": "; ".join(reasons),
-        # Capped: a verification record is evidence, not a log file.
-        "output": out[:2000],
-    }
+    def judge(text, code):
+        """Does this output look like the recorded issue? (hit, reasons)"""
+        rs, ok = [], True
+        if want:
+            h = _match(text, want)
+            ok = ok and h
+            rs.append(("found" if h else "DID NOT find") + " expected {!r}".format(want))
+        if want_absent:
+            g = not _match(text, want_absent)
+            ok = ok and g
+            rs.append(("absent as required" if g else "UNEXPECTEDLY present")
+                      + ": {!r}".format(want_absent))
+        if not want and not want_absent:
+            ok = code == 0
+            rs.append("no expectation recorded; judged on exit status {}".format(code))
+        return ok, rs
+
+    # --- differential: the attack must diverge from a negative control -------
+    control = rec.get("control")
+    if control:
+        try:
+            pout, pcode = _run(poc, timeout)
+        except _ProbeError as e:
+            return _result("inconclusive", "differential", "the PoC " + str(e))
+        try:
+            cout, ccode = _run(control, timeout)
+        except _ProbeError as e:
+            return _result("inconclusive", "differential", "the control " + str(e))
+        if _probe_failed(pout, pcode, want):
+            return _result("inconclusive", "differential",
+                           "the PoC produced no output and exited {}, so there was nothing to "
+                           "judge. Unreachable target, dropped tunnel or missing tool: re-probe "
+                           "rather than treating this as a refutation".format(pcode),
+                           exit=pcode, output=pout[:2000])
+        if _probe_failed(cout, ccode, want):
+            return _result("inconclusive", "differential",
+                           "the negative control produced no output and exited {}, so the attack "
+                           "had nothing to be compared against".format(ccode),
+                           exit=pcode, output=pout[:2000],
+                           control_exit=ccode, control_output=cout[:2000])
+        attack_ok, attack_why = judge(pout, pcode)
+        control_ok, _ = judge(cout, ccode)
+        common = dict(exit=pcode, output=pout[:2000], control_exit=ccode,
+                      control_output=cout[:2000])
+        if attack_ok and not control_ok:
+            return _result("proven", "differential",
+                           "the attack crossed a boundary the control did not: "
+                           + "; ".join(attack_why), **common)
+        if attack_ok and control_ok:
+            return _result("disproven", "differential",
+                           "the attack collapses onto the negative control: the control reaches "
+                           "the same result, so this is ordinary behaviour, not a finding",
+                           **common)
+        return _result("disproven", "differential",
+                       "the attack did not reproduce: " + "; ".join(attack_why), **common)
+
+    # --- expectation only: no control, so the ceiling is `reproduced` --------
+    try:
+        out, code = _run(poc, timeout)
+    except _ProbeError as e:
+        return _result("inconclusive", "expectation", "the PoC " + str(e))
+    if _probe_failed(out, code, want):
+        return _result("inconclusive", "expectation",
+                       "the PoC produced no output and exited {}, so there was nothing to judge. "
+                       "Unreachable target, dropped tunnel or missing tool: re-probe rather than "
+                       "treating this as a refutation".format(code),
+                       exit=code, output=out[:2000])
+    ok, why = judge(out, code)
+    if ok:
+        return _result("reproduced", "expectation",
+                       "; ".join(why) + ". No negative control is recorded, so this shows the PoC "
+                       "behaves as written, not that the behaviour is abnormal "
+                       "(add --control to reach `proven`)",
+                       exit=code, output=out[:2000])
+    return _result("disproven", "expectation", "; ".join(why), exit=code, output=out[:2000])
+
+
+# Kept as the old name so anything calling it still works; the ladder is the
+# only behaviour change.
+def run_poc(rec, timeout):
+    return run_oracle(rec, timeout)
 
 
 def cmd_verify(a):
@@ -383,11 +942,12 @@ def cmd_verify(a):
     worst = 0
     for it in targets:
         print(f"verifying {it.get('id')} — {it.get('title')}", file=sys.stderr)
-        res = run_poc(it, a.timeout)
+        res = run_oracle(it, a.timeout)
         it["verification"] = res
-        mark = {"confirmed": "CONFIRMED", "failed": "NOT REPRODUCED", "error": "ERROR"}[res["state"]]
-        print(f"{it.get('id')}  {mark}  {res.get('reason','')}")
-        worst = max(worst, {"confirmed": 0, "failed": 1, "error": 2}[res["state"]])
+        mark = {"proven": "PROVEN", "reproduced": "REPRODUCED",
+                "disproven": "DISPROVEN", "inconclusive": "INCONCLUSIVE"}[res["state"]]
+        print(f"{it.get('id')}  {mark}  [{res.get('oracle','?')}]  {res.get('reason','')}")
+        worst = max(worst, LADDER_RANK[res["state"]])
     save_all(path, items)
     # A non-zero exit lets a caller refuse to ship a report whose findings did
     # not reproduce, instead of discovering it in review.
@@ -488,16 +1048,20 @@ def sort_key(it):
 
 
 def verdict(it):
-    """One word for where a finding stands, for a human scanning a list."""
+    """Where a finding stands on the ladder, for a human scanning a list.
+
+    Derived from the verification record ALONE. Nothing an operator or a model
+    writes on the finding can reach this: `--status` is refused if it tries,
+    and `triage` is kept in its own field on purpose.
+    """
     v = it.get("verification") or {}
-    state = v.get("state")
-    if state == "confirmed":
-        return "reproduced"
-    if state == "failed":
-        return "NOT REPRO"
-    if state == "error":
-        return "verify error"
-    return "unverified" if it.get("poc") else "no PoC"
+    state = LEGACY_STATE.get(v.get("state"), v.get("state"))
+    return {
+        "proven": "PROVEN",
+        "reproduced": "reproduced",
+        "disproven": "DISPROVEN",
+        "inconclusive": "inconclusive",
+    }.get(state, "unverified" if it.get("poc") else "no PoC")
 
 
 def engagement_root(explicit=None):
@@ -691,12 +1255,26 @@ def cmd_report(a):
     if a.json:
         out = json.dumps(items, indent=2)
     else:
+        rung = lambda x: LEGACY_STATE.get(
+            (x.get("verification") or {}).get("state"), (x.get("verification") or {}).get("state"))
+        # A DISPROVEN finding is one the machine refuted. Listing it in the
+        # table the client reads, and counting it in "N finding(s)", ships a
+        # claim we have already disproved — labelled or not. It moves to its own
+        # section below so the record survives without being delivered as a
+        # finding.
+        refuted = [x for x in items if rung(x) == "disproven"]
+        items = [x for x in items if rung(x) != "disproven"]
+        # AFTER the refuted rows are out, or the histogram counts findings the
+        # count beside it does not: "4 finding(s) - 1 high, 1 low, 3 info" sums
+        # to five, and the extra one is the finding we just disproved.
         counts = {s: sum(1 for x in items if x.get("severity") == s) for s in SEV}
-        repro = sum(1 for x in items if (x.get("verification") or {}).get("state") == "confirmed")
+        proven = sum(1 for x in items if rung(x) == "proven")
+        repro = sum(1 for x in items if rung(x) == "reproduced")
         lines = ["# Penetration Test Findings", "",
                  f"_{len(items)} finding(s) — " +
                  ", ".join(f"{counts[s]} {s}" for s in SEV if counts[s]) + "_", "",
-                 f"_{repro} of {len(items)} reproduced by a recorded PoC._", "",
+                 f"_{proven} of {len(items)} proven against a negative control; "
+                 f"{repro} reproduced without one._", "",
                  "## Summary", "", "| ID | Severity | Verified | CVSS | OWASP | Title |",
                  "|----|----------|----------|------|-------|-------|"]
         for it in items:
@@ -723,6 +1301,17 @@ def cmd_report(a):
                 lines.append(f"**Description**\n\n{it['description']}\n")
             if it.get("evidence"):
                 lines.append(f"**Evidence / Reproduction**\n\n```\n{it['evidence']}\n```\n")
+            bound = it.get("flows") or []
+            if bound:
+                lines.append("**Captured traffic** ({} exchange(s), verbatim)\n".format(len(bound)))
+                for b in bound:
+                    lines.append("- `{} {}` -> {}  ·  `{}`  ·  sha256 `{}`".format(
+                        b.get("method", "?"), b.get("url", ""), b.get("status", "?"),
+                        b.get("file", ""), (b.get("sha256") or "")[:16]))
+                lines.append("")
+            elif it.get("url"):
+                lines.append("**Captured traffic:** none bound to this finding "
+                             "(`hacksor-findings update {} --flow <id>`)\n".format(it.get("id", "")))
             if it.get("poc"):
                 lines.append(f"**Proof of concept** (re-runnable)\n\n```sh\n{it['poc']}\n```\n")
                 v = it.get("verification") or {}
@@ -738,8 +1327,24 @@ def cmd_report(a):
             if it.get("remediation"):
                 lines.append(f"**Remediation**\n\n{it['remediation']}\n")
             lines.append("")
+        if refuted:
+            lines += ["## Refuted, not reported", "",
+                      "Recorded during testing and then DISPROVEN by re-proof: the attack did "
+                      "not reproduce, or it collapsed onto its negative control. Kept for the "
+                      "record; these are not findings.", ""]
+            for it in refuted:
+                v = it.get("verification") or {}
+                lines.append(f"- **{it.get('id','')}** {it.get('title','')} — "
+                             f"{v.get('reason','disproven')}")
+            lines.append("")
         out = "\n".join(lines)
     if a.output:
+        # Create the parent: `-o deliverables/report.md` is the documented path
+        # in a fresh engagement and used to die with FileNotFoundError after
+        # doing all the work.
+        parent = os.path.dirname(os.path.abspath(a.output))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(a.output, "w") as f:
             f.write(out + "\n")
         print(f"wrote {a.output} ({len(items)} finding(s))")
@@ -751,6 +1356,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="hacksor-findings", description="Structured findings + report generator.")
     p.add_argument("--file", help="findings JSONL path (overrides default)")
     p.add_argument("--engagement", help="work on another engagement's store, by directory (explicit opt-in)")
+    p.add_argument("--coverage-file", dest="coverage_file", help="coverage JSONL path (default: coverage.jsonl beside the findings store)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_common(sp):
@@ -767,6 +1373,14 @@ def build_parser():
         sp.add_argument("--expect", help="string/regex the PoC output MUST contain to count as proof")
         sp.add_argument("--expect-absent", dest="expect_absent",
                         help="string/regex the PoC output must NOT contain")
+        sp.add_argument("--flow", action="append", metavar="ID",
+                        help="bind a captured proxy flow as evidence (repeatable; id or unique prefix)")
+        sp.add_argument("--control", help="NEGATIVE CONTROL: the same request without the attack. "
+                                          "Required to reach `proven` — it is what separates a "
+                                          "boundary crossed from ordinary behaviour.")
+        sp.add_argument("--oob-check", dest="oob_check",
+                        help="a command whose NEW output means an out-of-band callback arrived "
+                             "(e.g. reading an interactsh-client log). Silence never disproves.")
 
     ad = sub.add_parser("add", help="record a finding")
     ad.add_argument("-t", "--title", required=True)
@@ -832,6 +1446,33 @@ def build_parser():
     rp.add_argument("-o", "--output"); rp.add_argument("--json", action="store_true")
     rp.add_argument("--include-suppressed", action="store_true", dest="include_suppressed")
     rp.set_defaults(fn=cmd_report)
+
+    # --- coverage ledger ---
+    at = sub.add_parser("asset", help="the attack surface this engagement knows about")
+    atsub = at.add_subparsers(dest="asset_cmd", required=True)
+    aa = atsub.add_parser("add", help="record one or more assets (idempotent on host+path)")
+    aa.add_argument("--host", action="append", required=True, metavar="HOST",
+                    help="hostname, IP or domain (repeatable)")
+    aa.add_argument("--type", choices=ASSET_TYPES, default="host")
+    aa.add_argument("--path", help="for an endpoint asset, the path")
+    aa.add_argument("--source", help="where it came from (subfinder, crt.sh, the client)")
+    aa.set_defaults(fn=cmd_asset, json=False)
+    al = atsub.add_parser("list", help="list known assets")
+    al.add_argument("--json", action="store_true")
+    al.set_defaults(fn=cmd_asset)
+
+    cv = sub.add_parser("cover", help="record that a check was run against an asset")
+    cv.add_argument("asset", help="asset id (A3), host, or host+path")
+    cv.add_argument("check", help="what was run (idor, authz, xss, nuclei, portscan)")
+    cv.add_argument("--status", choices=COVER_STATUS, default="tested")
+    cv.add_argument("--verdict", choices=COVER_VERDICT, default="clean")
+    cv.add_argument("--note")
+    cv.add_argument("--finding", help="the finding id this produced, if any")
+    cv.set_defaults(fn=cmd_cover)
+
+    gp = sub.add_parser("gaps", help="what has nothing on it, and what was tested unevenly")
+    gp.add_argument("--json", action="store_true")
+    gp.set_defaults(fn=cmd_gaps)
 
     cl = sub.add_parser("clear", help="delete all findings"); cl.set_defaults(fn=cmd_clear)
     return p
