@@ -1,0 +1,988 @@
+#!/usr/bin/env python3
+"""hacksor-mcp: the Hacksor CLIs behind one MCP server.
+
+WHY THIS EXISTS, given the CLIs already work when the model types them into a
+shell. Two things a shell command cannot give us:
+
+  1. A HOOK ON EVERY CALL. `hacksor-proxy scope gate` can only refuse traffic
+     that goes through the proxy; a tool run without it reaches the network
+     untouched. Here every call passes `_gate` first: a cloud-metadata or
+     link-local address is refused whatever tool asked for it, and an
+     out-of-scope host is refused too once the operator has turned the gate on
+     (`scope` began life as a log filter, so enforcing it unasked would refuse
+     work in every engagement that set one just to tidy its history). The
+     codex runtime sets `approvalPolicy = "never"` in Docker mode (the
+     container IS the sandbox), so this is the only per-call hook Hacksor has.
+
+  2. OUTPUT CAPPING. A scan writes 40k lines and all of them land in the
+     context window, where they are paid for on every subsequent turn. Here a
+     large result is spilled to a file and the model gets the head, the tail and
+     the path, which is the same information at 2% of the tokens.
+
+Plus schemas: a mistyped flag becomes a validation error with the allowed
+values, not a usage dump the model has to re-read.
+
+Stdlib only, like the CLIs it wraps. MCP is JSON-RPC 2.0 over newline-delimited
+stdio, which is ~100 lines here and avoids putting a node_modules tree in a
+19.5GB image that already fought one bun postinstall.
+
+STDOUT IS THE PROTOCOL. Every diagnostic goes to stderr; a stray print would
+corrupt the stream and the harness would drop the server.
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import traceback
+
+SERVER_NAME = "hacksor"
+SERVER_VERSION = "1.0.0"
+# Echoed back to the client when it asks for something we understand; a client
+# that asks for anything else still gets this, which is what the spec says to
+# do rather than failing the handshake.
+PROTOCOL_VERSION = "2025-06-18"
+
+BIN = "/usr/local/bin"
+FINDINGS = os.environ.get("HACKSOR_FINDINGS_BIN", os.path.join(BIN, "hacksor-findings"))
+PROXY = os.environ.get("HACKSOR_PROXY_BIN", os.path.join(BIN, "hacksor-proxy"))
+SUBAGENT = os.environ.get("HACKSOR_SUBAGENT_BIN", os.path.join(BIN, "hacksor-subagent"))
+
+# Results larger than this are spilled to a file. Chosen so an ordinary
+# findings list or history page never spills, and a scan dump always does.
+OUTPUT_CAP = 20_000
+SPILL_HEAD = 6_000
+SPILL_TAIL = 2_000
+
+DEFAULT_TIMEOUT = 300
+MAX_TIMEOUT = 1800
+
+
+def log(msg):
+    print("[hacksor-mcp] " + str(msg), file=sys.stderr, flush=True)
+
+
+# Nothing is imported from the sibling CLIs: in a live container the one at
+# /usr/local/bin/hacksor-proxy is a /bin/sh wrapper, not a Python module, so an
+# import would fail invisibly and the gate would pass everything. The CLIs are
+# invoked as programs and the gate reads their rules file directly.
+
+
+# ---------------------------------------------------------------- the hook ---
+#
+# The gate has two halves, deliberately built differently.
+#
+# ALWAYS REFUSED is inlined below and depends on nothing. Cloud metadata and
+# link-local are the addresses an injected agent is steered at, so that check
+# must not be able to fail. `hacksor-proxy` holds the same list and
+# `test_gate_floor_matches_the_proxy` pins them together, so drift is a failing
+# test rather than a silent hole.
+#
+# THE SCOPE LIST applies only while the gate is on, so this is NOT "every call
+# is gated" — it is the floor always, and the scope list on request.
+# It comes from the proxy's rules.json, which only exists once the
+# app has set the proxy up. It is resolved lazily and re-read, so a server that
+# started before the proxy was installed still gates afterwards.
+#
+# Why not simply import hacksor-proxy and call its gate_verdict: in a live
+# container `/usr/local/bin/hacksor-proxy` is a /bin/sh wrapper that execs
+# `python3 <codex_home>/proxy/hacksor-proxy`. Importing the wrapper as Python
+# fails, and that failure is invisible — the gate would pass everything and
+# nothing would say so. So the floor is local and the scope is read from the
+# rules file directly.
+
+METADATA_HOSTS = (
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "metadata.azure.com",
+)
+METADATA_ADDRS = (
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "192.0.0.192",
+    "fd00:ec2::254",
+)
+LINK_LOCAL_PREFIXES = ("169.254.", "fe80:")
+
+
+def _always_refused(host):
+    """A reason this host must never be reached, or None. Depends on nothing."""
+    h = (host or "").strip().lower().rstrip(".").strip("[]")
+    if not h:
+        return None
+    for name in METADATA_HOSTS:
+        if h == name or h.endswith("." + name):
+            return "cloud metadata host ({})".format(name)
+    for addr in METADATA_ADDRS:
+        if h == addr or h.startswith(addr + ":"):
+            return "cloud metadata address ({})".format(addr)
+    for pref in LINK_LOCAL_PREFIXES:
+        if h.startswith(pref):
+            return "link-local address"
+    return None
+
+
+# Content is keyed on the file's mtime, not on a clock: a time-based TTL meant
+# `scope gate on` did not take effect for up to 5 seconds, and the self-test
+# caught an out-of-scope call going through inside that window. A gate that is
+# briefly off while the operator believes it is on is worse than no gate, so a
+# stat per call is the right trade. The resolved PATH is cached on a clock
+# instead, because it only changes when the app reinstalls the wrapper.
+_RULES_CACHE = {"value": None, "path": None, "mtime": None}
+_PATH_CACHE = {"at": 0.0, "path": None}
+_PATH_TTL = 30.0
+
+
+def _plausible_rules(path):
+    """A rules path we are willing to believe.
+
+    Guards against the failure that made this function worth writing twice: if
+    PROXY is the raw Python script rather than the app's shell wrapper, its own
+    SOURCE contains the string HACKSOR_PROXY_RULES, and a regex happily matched
+    that into the path `")`. A nonsense path exists=False forever, so the scope
+    gate silently switched itself off.
+    """
+    return isinstance(path, str) and path.startswith("/") and path.endswith(".json")
+
+
+def _rules_candidates():
+    """Where the proxy's scope rules might be, most specific first."""
+    out = []
+    env = os.environ.get("HACKSOR_PROXY_RULES")
+    if env:
+        out.append(env)
+    try:
+        with open(PROXY) as f:
+            head = f.read(2048)
+        first = head.split("\n", 1)[0]
+        # Only a SHELL wrapper names the real paths. The Python script merely
+        # mentions the variable names, so parsing it yields garbage.
+        if first.startswith("#!") and "python" not in first:
+            import re as _re
+            m = _re.search(r"""HACKSOR_PROXY_RULES=(?:'([^']+)'|"([^"]+)"|(\S+))""", head)
+            if m:
+                out.append(next(g for g in m.groups() if g))
+            m = _re.search(r"""python3?\s+(?:'([^']+)'|"([^"]+)"|(/\S+))""", head)
+            if m:
+                out.append(os.path.join(
+                    os.path.dirname(next(g for g in m.groups() if g)), "rules.json"))
+    except OSError:
+        pass
+    out.append(os.path.join(os.path.expanduser("~"), ".hacksor", "proxy", "rules.json"))
+    return [c for c in out if _plausible_rules(c)]
+
+
+def _rules_path():
+    """The first candidate that exists, else the default.
+
+    Returning the default when nothing exists yet is deliberate: the rules file
+    is created when the operator first sets a scope, and the 5s re-read then
+    picks it up without restarting the server.
+    """
+    cands = _rules_candidates()
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    # Nothing exists yet. Return the MOST SPECIFIC candidate, not the generic
+    # default: an explicit HACKSOR_PROXY_RULES, or the path the wrapper names,
+    # is where the file will appear when the operator first sets a scope.
+    # Returning the fallback instead meant that file was never read, so `scope
+    # gate on` had no effect for the rest of the process.
+    return cands[0] if cands else None
+
+
+def _cached_rules_path():
+    now = time.time()
+    if now - _PATH_CACHE["at"] < _PATH_TTL and _PATH_CACHE["path"] is not None:
+        return _PATH_CACHE["path"]
+    _PATH_CACHE["at"], _PATH_CACHE["path"] = now, _rules_path()
+    return _PATH_CACHE["path"]
+
+
+def _proxy_rules():
+    path = _cached_rules_path()
+    try:
+        mtime = os.stat(path).st_mtime if path else None
+    except OSError:
+        mtime = None
+    if (_RULES_CACHE["value"] is not None and _RULES_CACHE["path"] == path
+            and _RULES_CACHE["mtime"] == mtime):
+        return _RULES_CACHE["value"]
+    rules = {}
+    if path:
+        try:
+            with open(path) as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                rules = loaded
+        except (OSError, ValueError):
+            pass
+    if path != _RULES_CACHE["path"]:
+        log("scope rules: {}".format(path or "none found (the always-refused floor still applies)"))
+    _RULES_CACHE.update(value=rules, path=path, mtime=mtime)
+    return rules
+
+
+def _in_scope(host, scope):
+    """Same substring match the proxy uses, so the two agree about a host."""
+    return any(s.lower() in (host or "").lower() for s in scope)
+
+
+# Keyed by notes path: different calls may name different engagements, and one
+# shared slot would hand a call another engagement's scope.
+_NOTES_CACHE = {}
+
+
+def engagement_scope_hosts(start=None):
+    """Hosts named in the open engagement's `## Scope`, or [].
+
+    The gate used to consult the proxy's rules.json ALONE, and then told the
+    operator that list was "the engagement's own". It is not: the engagement's
+    authorization of record is the Scope section of its notes, which is what the
+    pinned state quotes and what a subagent is briefed with. So a host the
+    operator wrote down as in-scope was refused by a gate claiming to enforce
+    their scope, which is the worst kind of wrong — it looks like a policy
+    decision and is a lookup in the wrong file.
+    """
+    # `start` is the engagement the CALL named. Using the server's cwd instead
+    # was a real refusal: the harness starts us wherever it likes, and in a tree
+    # holding many engagements that resolves to none of them, so every notes
+    # scope read as empty and an authorized host was refused.
+    eng = _find_engagement(start or os.getcwd())
+    notes = os.path.join(eng, "ENGAGEMENT_NOTES.md") if eng else None
+    try:
+        mtime = os.stat(notes).st_mtime if notes else None
+    except OSError:
+        mtime = None
+    hit = _NOTES_CACHE.get(notes)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    hosts = []
+    if notes and mtime is not None:
+        try:
+            with open(notes, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            import re as _re
+            mm = _re.search(r"^##\s+Scope\s*$(.*?)(?=^##\s|\Z)", text, _re.M | _re.S)
+            if mm:
+                body = _re.sub(r"<!--.*?-->", "", mm.group(1), flags=_re.S)
+                for line in body.splitlines():
+                    # "NOT the billing subdomain" is an exclusion, not a grant.
+                    if _re.match(r"\s*(-\s*)?(NOT|EXCEPT|EXCLUDE)\b", line, _re.I):
+                        continue
+                    hosts += _hosts_in(line)
+        except OSError:
+            pass
+    if notes:
+        _NOTES_CACHE[notes] = (mtime, hosts)
+    return hosts
+
+
+def _find_engagement(start):
+    """The engagement directory containing `start`, or None. Mirrors the CLIs."""
+    cur = os.path.abspath(start or os.getcwd())
+    home = os.path.abspath(os.path.expanduser("~"))
+    for _ in range(8):
+        if os.path.isfile(os.path.join(cur, "ENGAGEMENT_NOTES.md")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur or cur == home:
+            return None
+        cur = parent
+    return None
+
+
+def _gate_state():
+    """Whether the gate was ON for this call, and the scope it enforced.
+
+    Recorded on every audited call because the alternative is arguing about it
+    later. A self-test reported an out-of-scope URL being ACCEPTED while the
+    gate was supposedly on; the gate logic reproduces correctly, so the gate was
+    not actually on -- but nothing in the record could settle that either way.
+    Now it can.
+    """
+    try:
+        r = _proxy_rules()
+        return bool(r.get("gate")), list(r.get("scope") or [])
+    except Exception:
+        return False, []
+
+
+def _audit(entry):
+    try:
+        base = os.path.join(os.path.expanduser("~"), ".hacksor")
+        os.makedirs(base, exist_ok=True)
+        # Both MCP servers append to this one file, so every row says which one
+        # wrote it. Without that, a row from hacksor-intel (which has no gate,
+        # by design) looks like a hacksor row that forgot to record one.
+        entry.setdefault("server", "hacksor")
+        with open(os.path.join(base, "mcp-audit.jsonl"), "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass   # an unwritable audit log must not take the tool down
+
+
+# Last labels that mean "this is a filename", not "this is a host". Without
+# this the gate refuses `--items subs.txt`, `-o report.md` and
+# `src/auth/login.rs` as out-of-scope hosts, which is worse than no gate: the
+# operator turns it off and loses the metadata protection with it.
+FILE_EXT = {
+    "txt", "md", "json", "jsonl", "log", "csv", "tsv", "xml", "html", "htm",
+    "yml", "yaml", "toml", "ini", "conf", "cfg", "lock", "sql", "db", "sqlite",
+    "py", "ts", "tsx", "js", "mjs", "cjs", "rs", "go", "java", "c", "h", "cpp",
+    "sh", "bash", "ps1", "rb", "php", "pl", "lua",
+    "pem", "key", "crt", "cer", "p12", "pfx",
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+    "pcap", "pcapng", "bin", "exe", "dll", "so", "dylib", "elf", "apk", "jar",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "pdf", "doc", "docx",
+    "har", "http", "out", "tmp", "bak", "old", "diff", "patch", "env",
+}
+
+
+def _looks_like_host(tok):
+    """Is this token a host we should gate on, or just a word with a dot in it?
+
+    An IP always counts. A dotted name counts only when its last label looks
+    like a TLD and is not a file extension. Everything else is left alone: a
+    false refusal trains the operator to switch the gate off.
+    """
+    import re
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", tok):
+        return True
+    if ":" in tok and re.search(r"[0-9a-f]{0,4}:[0-9a-f]{0,4}", tok):
+        return True                       # IPv6
+    labels = tok.split(".")
+    if len(labels) < 2:
+        return False
+    tld = labels[-1]
+    if not re.fullmatch(r"[a-z]{2,24}", tld):
+        return False
+    return tld not in FILE_EXT
+
+
+def _hosts_in(value):
+    """Hosts and addresses in one argument value.
+
+    A value that is an existing path on disk is skipped outright: it is a file
+    the operator or the agent named, not a target.
+    """
+    import re
+    text = str(value or "")
+    try:
+        if text and (os.path.exists(text) or os.path.isabs(text)):
+            return []
+    except (OSError, ValueError):
+        pass
+    found = []
+    # A URL's host always counts, extension or not: http://x.test/a.txt is a
+    # request to x.test.
+    for m in re.finditer(r"https?://(\[[0-9a-fA-F:]+\]|[^/\s:'\"]+)", text):
+        found.append(m.group(1))
+    url_spans = [m.span() for m in re.finditer(r"https?://\S+", text)]
+    for m in re.finditer(r"(?<![\w.@-])([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|\[[0-9a-fA-F:]+\])(?![\w-])",
+                         text):
+        # already counted as part of a URL
+        if any(a <= m.start() < b for a, b in url_spans):
+            continue
+        # a path segment, not a host
+        if m.start() > 0 and text[m.start() - 1] in "/\\":
+            continue
+        found.append(m.group(1))
+    out, seen = [], set()
+    for h in found:
+        h = h.strip().strip("[]").lower().rstrip(".")
+        if not h or h in seen:
+            continue
+        seen.add(h)
+        if _looks_like_host(h):
+            out.append(h)
+    return out
+
+
+# Fields that DESCRIBE rather than act. A host named here is being written down,
+# not contacted, so gating them is a pure false positive — and a costly one: the
+# self-test could not record a prompt-injection finding because its evidence
+# quoted 169.254.169.254, which is exactly the finding worth keeping.
+#
+# Enumerating the descriptive fields rather than the actionable ones is
+# deliberate. A new tool with a new field is then gated by default: the failure
+# mode is a visible false refusal, not a silent miss.
+DESCRIPTIVE_FIELDS = frozenset({
+    "title", "description", "evidence", "remediation", "note", "reason",
+    "expect", "expect_absent", "source", "owasp", "cvss", "cvss_vector",
+})
+
+
+def _gate(tool, args):
+    """None to allow, or a refusal string.
+
+    This is the piece the proxy gate cannot do: it sees every tool call, not
+    only the requests that happened to be routed through the proxy.
+    """
+    candidates = []
+    for k, v in args.items():
+        if k in DESCRIPTIVE_FIELDS:
+            continue
+        for item in (v if isinstance(v, list) else [v]):
+            if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                candidates += _hosts_in(item)
+    if not candidates:
+        return None
+
+    def refuse(reason, host):
+        return ("hacksor-mcp refused this call: {}\n"
+                "Tool: {}  Host: {}\n"
+                "Cloud-metadata and link-local addresses are refused always. A host is in scope "
+                "if it is in the proxy list (`hacksor-proxy scope list`) OR in the engagement "
+                "notes' Scope section. If this host IS authorized, add it to one of those; do not "
+                "route around this."
+                ).format(reason, tool, host)
+
+    # The floor, which cannot be switched off or fail to load.
+    for h in candidates:
+        why = _always_refused(h)
+        if why:
+            return refuse("refused: " + why, h)
+
+    # The engagement's scope, when the operator turned the gate on.
+    rules = _proxy_rules()
+    proxy_scope = rules.get("scope") or []
+    if not rules.get("gate") or not proxy_scope:
+        return None
+    # Both sources count: what the operator wrote in the engagement's Scope, and
+    # what they added to the proxy's list. Either is an authorization.
+    notes_scope = engagement_scope_hosts(args.get("engagement"))
+    allowed = list(proxy_scope) + list(notes_scope)
+    for h in candidates:
+        if not _in_scope(h, allowed):
+            where = "proxy scope: {}".format(", ".join(proxy_scope))
+            if notes_scope:
+                where += "; engagement notes: {}".format(", ".join(notes_scope))
+            return refuse("out of scope: {} is in neither the proxy scope list nor the "
+                          "engagement's Scope section ({})".format(h, where), h)
+    return None
+
+
+def _spill(text, tool):
+    """Keep a large result out of the context window without losing it."""
+    try:
+        base = os.path.join(os.path.expanduser("~"), ".hacksor", "spill")
+        os.makedirs(base, exist_ok=True)
+        path = os.path.join(base, "{}-{}.txt".format(tool, int(time.time() * 1000)))
+        with open(path, "w") as f:
+            f.write(text)
+    except OSError:
+        # Cannot spill, so truncating is the only option left; say so rather
+        # than pretending the output was complete.
+        return text[:OUTPUT_CAP] + "\n\n[truncated at {} chars; the spill file could not be written]".format(OUTPUT_CAP)
+    lines = text.count("\n") + 1
+    return (
+        "{}\n\n[... {} chars / {} lines elided ...]\n\n{}\n\n"
+        "[FULL OUTPUT: {}  ({} chars). Read it with `rg <pattern> {}` or `sed -n '100,200p' {}` "
+        "rather than cat, so only what you need enters the context.]"
+    ).format(text[:SPILL_HEAD], len(text) - SPILL_HEAD - SPILL_TAIL, lines,
+             text[-SPILL_TAIL:], path, len(text), path, path)
+
+
+def _run(argv, timeout, cwd=None):
+    """Run one CLI. Returns (text, exit_code)."""
+    try:
+        # stdin=DEVNULL and a new session are both load-bearing, not hygiene.
+        #
+        # Without them `codex exec` (via subagent_run) INHERITS this server's
+        # stdin, which is the live JSON-RPC pipe from the harness. It prints
+        # "Reading additional input from stdin..." and waits forever for a
+        # request that is not coming. The orphan also keeps the stdout pipe
+        # open, so capture_output never reaches EOF and this call never
+        # returns — which blocks EVERY later tool call, not just this one. A
+        # measured 2-second CLI run became a hung server.
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=min(timeout, MAX_TIMEOUT), cwd=cwd,
+                           stdin=subprocess.DEVNULL, start_new_session=True)
+        out = (r.stdout or "")
+        if r.stderr:
+            out += ("\n" if out and not out.endswith("\n") else "") + r.stderr
+        return out.strip(), r.returncode
+    except subprocess.TimeoutExpired:
+        return "(timed out after {}s; nothing was recorded)".format(timeout), 124
+    except PermissionError:
+        # A checkout's CLI is mode 644; the image chmods it at build time. Run
+        # it through this interpreter instead of reporting a missing tool.
+        try:
+            r = subprocess.run([sys.executable] + list(argv), capture_output=True,
+                               text=True, timeout=min(timeout, MAX_TIMEOUT), cwd=cwd,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+            out = (r.stdout or "")
+            if r.stderr:
+                out += ("\n" if out and not out.endswith("\n") else "") + r.stderr
+            return out.strip(), r.returncode
+        except Exception as e:
+            return "(not executable and could not be run via the interpreter: {})".format(e), 126
+    except FileNotFoundError:
+        return "(not installed in this runtime: {})".format(argv[0]), 127
+    except Exception as e:
+        return "(could not run: {})".format(e), 1
+
+
+# ------------------------------------------------------------------- tools ---
+
+# The server inherits the harness's cwd, which is not always inside the
+# engagement the operator means: a tree holding many engagement directories
+# resolves to none of them. The findings CLIs already take --engagement, so pass
+# it through rather than making the model cd around.
+def _engagement(args):
+    v = (args or {}).get("engagement")
+    return ["--engagement", str(v)] if v else []
+
+
+def _flag(args, name, flag=None, repeatable=False):
+    """One argument rendered as CLI flags, or []."""
+    v = args.get(name)
+    if v is None or v == "" or v == []:
+        return []
+    f = flag or ("--" + name.replace("_", "-"))
+    if repeatable:
+        items = v if isinstance(v, list) else [v]
+        out = []
+        for it in items:
+            out += [f, str(it)]
+        return out
+    if isinstance(v, bool):
+        return [f] if v else []
+    return [f, str(v)]
+
+
+SEVERITIES = ["critical", "high", "medium", "low", "info"]
+
+TOOLS = []
+
+
+def tool(name, description, schema, handler):
+    TOOLS.append({"name": name, "description": description, "inputSchema": schema,
+                  "_handler": handler})
+
+
+def _obj(props, required=()):
+    return {"type": "object", "properties": props, "required": list(required)}
+
+
+S = lambda d: {"type": "string", "description": d}
+B = lambda d: {"type": "boolean", "description": d}
+I = lambda d: {"type": "integer", "description": d}
+E = lambda vals, d: {"type": "string", "enum": vals, "description": d}
+A = lambda d: {"type": "array", "items": {"type": "string"}, "description": d}
+
+
+# --- findings ---
+
+def h_findings_add(a):
+    argv = [FINDINGS, "add", "-t", a["title"]]
+    argv += _flag(a, "severity", "-s") + _flag(a, "url", "-u")
+    argv += _flag(a, "description", "-d") + _flag(a, "evidence", "-e")
+    argv += _flag(a, "cvss") + _flag(a, "owasp") + _flag(a, "remediation")
+    argv += _flag(a, "poc") + _flag(a, "expect") + _flag(a, "control")
+    argv += _flag(a, "oob_check", "--oob-check")
+    argv += _flag(a, "flow", "--flow", repeatable=True)
+    return argv
+
+
+tool("findings_add",
+     "Record a vulnerability. ALWAYS pass poc + expect (how to re-demonstrate it and what proves "
+     "it worked) and control (the same request WITHOUT the attack). Without a control the finding "
+     "can only reach `reproduced`, never `proven`. Pass flow to bind captured proxy traffic as "
+     "evidence.",
+     _obj({"title": S("one line, specific: 'IDOR on /api/orders', not 'access control issue'"),
+           "severity": E(SEVERITIES, "calibrated to demonstrated impact, not potential"),
+           "url": S("the affected URL or asset"),
+           "description": S("what the issue is and why it matters"),
+           "evidence": S("what you observed, verbatim where it matters"),
+           "cvss": S("a score or a full vector string"),
+           "owasp": S("e.g. 'A01: Broken Access Control'"),
+           "remediation": S("how to fix it"),
+           "poc": S("a shell command that re-demonstrates the issue"),
+           "expect": S("string or regex the poc output MUST contain to count as proof"),
+           "control": S("THE NEGATIVE CONTROL: the same command without the attack. This is what "
+                        "separates a real finding from ordinary behaviour."),
+           "oob_check": S("for blind classes: a command whose new output means a callback arrived"),
+           "flow": A("proxy flow ids to bind as evidence (id or unique prefix)")},
+          ["title"]),
+     h_findings_add)
+
+tool("findings_list",
+     "List this engagement's findings with their verdict on the proof ladder.",
+     _obj({"severity": E(SEVERITIES, "only this severity"),
+           "json": B("machine-readable")}),
+     lambda a: [FINDINGS, "list"] + _flag(a, "severity", "-s") + _flag(a, "json"))
+
+tool("findings_show", "One finding in full, including bound traffic and verification history.",
+     _obj({"id": S("finding id, e.g. F3")}, ["id"]),
+     lambda a: [FINDINGS, "show", a["id"]])
+
+tool("findings_verify",
+     "Re-prove findings mechanically. Lands each on PROVEN (diverged from its control, or an "
+     "out-of-band callback fired) / reproduced (matched its expectation, no control) / DISPROVEN "
+     "(did not reproduce, or collapsed onto the control) / inconclusive (the probe itself failed). "
+     "Run this before reporting. A DISPROVEN finding is rewritten or removed, never shipped.",
+     _obj({"id": S("one finding; omit with all=true"),
+           "all": B("every finding that has a poc"),
+           "timeout": I("per-poc seconds")}),
+     lambda a: [FINDINGS, "verify"] + (["--all"] if a.get("all") else [a["id"]])
+               + _flag(a, "timeout"))
+
+def h_findings_update(a):
+    argv = [FINDINGS, "update", a["id"]]
+    for k, flag in (("title", "-t"), ("severity", "-s"), ("url", "-u"),
+                    ("description", "-d"), ("evidence", "-e")):
+        argv += _flag(a, k, flag)
+    for k in ("remediation", "status", "poc", "expect", "control"):
+        argv += _flag(a, k)
+    argv += _flag(a, "expect_absent", "--expect-absent")
+    argv += _flag(a, "oob_check", "--oob-check")
+    argv += _flag(a, "flow", "--flow", repeatable=True)
+    return argv
+
+
+tool("findings_update",
+     "Edit a recorded finding, including its proof recipe. Use this to add the `control` a finding "
+     "was recorded without, or to bind traffic found later.",
+     _obj({"id": S("finding id, e.g. F3"),
+           "title": S(""), "severity": E(SEVERITIES, ""), "url": S(""),
+           "description": S(""), "evidence": S(""), "remediation": S(""),
+           "status": S("workflow only: open, fixed, wontfix, retest-pending. It cannot claim "
+                       "the finding is verified; only findings_verify can do that."),
+           "poc": S("replace the re-demonstration command"),
+           "expect": S("replace what proves it worked"),
+           "expect_absent": S("replace what must NOT appear"),
+           "control": S("add or replace the NEGATIVE CONTROL"),
+           "oob_check": S("add or replace the out-of-band check"),
+           "flow": A("bind more proxy flows as evidence")}, ["id"]),
+     h_findings_update)
+
+tool("findings_report", "Generate the Markdown report.",
+     _obj({"output": S("write to this path instead of returning it")}),
+     lambda a: [FINDINGS, "report"] + _flag(a, "output", "-o"))
+
+tool("findings_triage",
+     "Record the OPERATOR's judgement, which is separate from whether it reproduces. Suppressing "
+     "also remembers the finding across engagements.",
+     _obj({"id": S("finding id"), "decision": E(["accepted", "suppressed"], "the judgement"),
+           "reason": S("why")}, ["id", "decision"]),
+     lambda a: [FINDINGS, "triage", a["id"], a["decision"]] + _flag(a, "reason"))
+
+# --- coverage ---
+
+tool("asset_add",
+     "Record attack surface. Idempotent on host+path, so re-adding after more recon is free and "
+     "two workers submitting the same host produce one row. Feed subfinder/httpx output straight in.",
+     _obj({"host": A("hostnames, IPs or domains"),
+           "type": E(["domain", "host", "service", "app", "endpoint", "param", "other"], "what it is"),
+           "path": S("for an endpoint asset"),
+           "source": S("where it came from (subfinder, crt.sh, the client)")}, ["host"]),
+     lambda a: [FINDINGS, "asset", "add"] + _flag(a, "host", "--host", repeatable=True)
+               + _flag(a, "type") + _flag(a, "path") + _flag(a, "source"))
+
+tool("asset_list", "The attack surface recorded so far.",
+     _obj({"json": B("machine-readable")}),
+     lambda a: [FINDINGS, "asset", "list"] + _flag(a, "json"))
+
+tool("cover",
+     "Record that a check was RUN against an asset, whatever the outcome. blocked and inconclusive "
+     "are real answers. Do this as you work: a 'clean' verdict written from memory an hour later is "
+     "a guess.",
+     _obj({"asset": S("asset id (A3), host, or host/path"),
+           "check": S("what was run: idor, authz, xss, nuclei, portscan"),
+           "status": E(["tested", "partial", "blocked", "skipped"], "how far it got"),
+           "verdict": E(["clean", "finding", "inconclusive"], "what it found"),
+           "note": S("anything worth remembering"),
+           "finding": S("the finding id this produced, if any")},
+          ["asset", "check"]),
+     lambda a: [FINDINGS, "cover", a["asset"], a["check"]] + _flag(a, "status")
+               + _flag(a, "verdict") + _flag(a, "note") + _flag(a, "finding"))
+
+tool("gaps",
+     "What has nothing on it, and what was tested unevenly. RUN THIS BEFORE TELLING THE OPERATOR "
+     "YOU ARE DONE. Reports untouched assets, checks applied to most of a type but not all of it "
+     "(almost always an oversight), and everything blocked or inconclusive.",
+     _obj({"json": B("machine-readable")}),
+     lambda a: [FINDINGS, "gaps"] + _flag(a, "json"))
+
+# --- proxy ---
+
+tool("proxy_history", "Captured HTTP flows, filtered.",
+     _obj({"host": S("only this host"), "method": S("only this method"),
+           "status": I("only this status"), "search": S("regex over the request"),
+           "grep": S("regex over the response body"),
+           "in_scope": B("only hosts in the scope list"),
+           "all_hosts": B("DON'T filter to this engagement's hosts. `history` defaults to them, "
+                          "so a flow captured against a host the engagement is not named after "
+                          "is invisible without this."),
+           "engagement": S("the engagement whose hosts to filter by; without it the "
+                           "engagement is found from the server's working directory, which "
+                           "is not necessarily yours"),
+           "limit": I("most recent N")}),
+     lambda a: [PROXY, "history"] + _engagement(a) + _flag(a, "host") + _flag(a, "method")
+               + _flag(a, "status") + _flag(a, "search") + _flag(a, "grep")
+               + _flag(a, "in_scope", "--in-scope") + _flag(a, "all_hosts", "--all-hosts")
+               + _flag(a, "limit"))
+
+tool("proxy_show", "One flow's full request and response. Use its id with findings_add(flow=...).",
+     _obj({"id": S("flow id, a prefix, or -1 for the most recent. A bare number is "
+                   "ambiguous against flow ids: -1/-2 are the reliable handles."),
+           "full": B("elide bodies instead of returning them whole (default: whole, "
+                     "because oversized results are spilled to a file rather than dumped "
+                     "into context)")}, ["id"]),
+     # full by default: the CLI otherwise clips at ~8k, below our spill
+     # threshold, so a large body was silently truncated mid-token with no file
+     # to go and read. Pass full=false to get the CLI's own elision back.
+     lambda a: [PROXY, "show", a["id"]] + ([] if a.get("full") is False else ["--full"]))
+
+tool("proxy_repeat",
+     "Resend a captured request with edits (Repeater). The main way to probe an endpoint by hand: "
+     "change one thing, resend, read the response.",
+     _obj({"id": S("flow id to base it on"), "method": S("override the method"),
+           "url": S("override the URL"), "set_header": A("'K: V' headers to set"),
+           "del_header": A("header names to remove"), "set_param": A("k=v query params"),
+           "data_param": A("k=v body params"), "body": S("raw body"),
+           "headers": B("show response headers"), "full": B("show the full response")},
+          ["id"]),
+     lambda a: [PROXY, "repeat", a["id"]] + _flag(a, "method") + _flag(a, "url")
+               + _flag(a, "set_header", "--set-header", repeatable=True)
+               + _flag(a, "del_header", "--del-header", repeatable=True)
+               + _flag(a, "set_param", "--set-param", repeatable=True)
+               + _flag(a, "data_param", "--data-param", repeatable=True)
+               + _flag(a, "body") + _flag(a, "headers")
+               + ([] if a.get("full") is False else ["--full"]))
+
+tool("proxy_scope",
+     "The engagement's host scope, and the gate. `gate on` makes a request to a host outside the "
+     "list fail at the proxy instead of being sent.",
+     _obj({"op": E(["list", "add", "clear", "gate"], "what to do"),
+           "host": S("for add; or on/off for gate")}, ["op"]),
+     lambda a: [PROXY, "scope", a["op"]] + ([str(a["host"])] if a.get("host") else []))
+
+# --- subagents ---
+
+tool("subagent_run",
+     "Delegate ONE bounded task to a fresh agent with its own context. It gets the engagement "
+     "scope and the task, nothing else: no chat history, no map of the wider job. Brief it as if "
+     "it knows nothing, because it does. Use isolate/include to give it only the files the task "
+     "needs.",
+     _obj({"task": S("self-contained, with the target, the credential it needs, and the success "
+                     "criterion"),
+           "role": E(["task", "validate", "recon", "code"], "how the worker frames itself"),
+           "model": S("the model id YOU are running on"),
+           "isolate": B("a fresh empty workspace instead of the current tree"),
+           "include": A("only these paths go into the workspace"),
+           "git_worktree": S("isolate as a sparse git worktree of this repo"),
+           "timeout": I("seconds, default 900"),
+           "keep": B("leave the worker's workspace in place when it finishes, so you can inspect what it could actually see"),
+           "engagement": S("the engagement this work belongs to; its workspace lands there"),
+           "cd": S("working directory for the worker (defaults to the engagement)")}, ["task"]),
+     lambda a: [SUBAGENT, "run"] + _flag(a, "role") + _flag(a, "model")
+               + _flag(a, "isolate") + _flag(a, "include", "--include", repeatable=True)
+               + _flag(a, "git_worktree", "--git-worktree") + _flag(a, "timeout")
+               + _flag(a, "keep") + _flag(a, "cd") + [a["task"]])
+
+tool("subagent_map",
+     "Fan one task out over many items, N at a time. For repeating the same bounded work across a "
+     "list (many hosts, endpoints, params). '{}' in the task is replaced by each item. Returns one "
+     "merged report per item, so a 40-host sweep costs you one result instead of 40 tool rounds.",
+     _obj({"task": S("must contain '{}' where each item goes"),
+           "list": A("the items"),
+           "items_file": S("a file with one item per line, instead of list"),
+           "role": E(["task", "validate", "recon", "code"], "how the workers frame themselves"),
+           "model": S("the model id YOU are running on"),
+           "concurrency": I("parallel workers, default 4; keep it low for heavy scans"),
+           "isolate": B("each worker in its own workspace"),
+           "timeout": I("per-worker seconds"),
+           "keep": B("leave the worker's workspace in place when it finishes, so you can inspect what it could actually see"),
+           "engagement": S("the engagement this work belongs to; its workspace lands there"),
+           "cd": S("working directory for the worker (defaults to the engagement)")}, ["task"]),
+     lambda a: [SUBAGENT, "map", "--task", a["task"]]
+               + (["--list", ",".join(a["list"])] if a.get("list") else [])
+               + _flag(a, "items_file", "--items") + _flag(a, "role") + _flag(a, "model")
+               + _flag(a, "concurrency") + _flag(a, "isolate") + _flag(a, "timeout")
+               + _flag(a, "keep") + _flag(a, "cd"))
+
+
+# Every tool backed by the findings CLI accepts --engagement, so advertise it
+# rather than leaving the model to discover that its cwd resolved to nothing.
+for _t in TOOLS:
+    if _t["name"].startswith(("findings_", "asset_")) or _t["name"] in ("cover", "gaps"):
+        _t["inputSchema"]["properties"]["engagement"] = S(
+            "the engagement directory to work in, when the current one is not it "
+            "(a tree holding several engagement directories resolves to none of them)")
+
+BY_NAME = {t["name"]: t for t in TOOLS}
+
+
+# -------------------------------------------------------------- validation ---
+
+def _validate(schema, args):
+    """Say what is wrong and what was allowed, so a retry can succeed.
+
+    A usage dump makes the model re-read the whole surface; naming the field
+    and its options does not.
+    """
+    props = schema.get("properties", {})
+    for req in schema.get("required", []):
+        if args.get(req) in (None, "", []):
+            return "missing required field {!r}".format(req)
+    for k, v in args.items():
+        if k not in props:
+            return "unknown field {!r}. Allowed: {}".format(k, ", ".join(sorted(props)))
+        spec, t = props[k], props[k].get("type")
+        if spec.get("enum") and v not in spec["enum"]:
+            return "{!r} must be one of: {}".format(k, ", ".join(spec["enum"]))
+        if t == "array" and not isinstance(v, list):
+            # A single value for a repeatable field is unambiguous intent, so
+            # take it rather than bouncing the call: host: "a.example.test"
+            # meant one host, every time it happened.
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                args[k] = [v]
+                continue
+            return "{!r} must be an array (or a single value)".format(k)
+        if t == "integer" and not isinstance(v, int):
+            return "{!r} must be an integer".format(k)
+        if t == "boolean" and not isinstance(v, bool):
+            return "{!r} must be true or false".format(k)
+    return None
+
+
+def call_tool(name, args):
+    """One tool call, through the hook. Returns (text, is_error)."""
+    started = time.time()
+    t = BY_NAME.get(name)
+    if not t:
+        return "unknown tool {!r}. Available: {}".format(name, ", ".join(sorted(BY_NAME))), True
+    args = args or {}
+
+    bad = _validate(t["inputSchema"], args)
+    if bad:
+        _audit({"at": started, "tool": name, "outcome": "invalid", "reason": bad,
+                "gate": _gate_state()[0]})
+        return "hacksor-mcp: {}".format(bad), True
+
+    refused = _gate(name, args)
+    if refused:
+        gate_on, gate_scope = _gate_state()
+        # The scope goes in as a LIST, not inside the prose reason. Truncating
+        # the reason at 200 chars cut a long hostname in half, and a half-written
+        # host in an audit log is worse than none: it reads like a different host.
+        _audit({"at": started, "tool": name, "outcome": "refused", "reason": refused[:600],
+                "gate": gate_on, "gate_scope": gate_scope if gate_on else None})
+        return refused, True
+
+    args = dict(args)
+    eng = args.get("engagement")
+    if eng:
+        # A relative path belongs to the ENGAGEMENT the caller named, not to
+        # whatever directory the harness started us in. Resolving it against our
+        # cwd once wrote a report into a different engagement and overwrote it.
+        out = args.get("output")
+        if out and not os.path.isabs(str(out)):
+            args["output"] = os.path.join(str(eng), str(out))
+        # Workers belong to that engagement too: `workers_root` walks up from the
+        # worker's cwd, so point it there.
+        if t["name"].startswith("subagent_") and not args.get("cd"):
+            args["cd"] = str(eng)
+    argv = t["_handler"](args)
+    # --engagement is a global on the findings CLI, so it goes before the
+    # subcommand that the handler put first.
+    if eng and argv and argv[0] == FINDINGS:
+        argv = [argv[0]] + _engagement(args) + argv[1:]
+    text, code = _run(argv, args.get("timeout") or DEFAULT_TIMEOUT)
+    raw_len = len(text)
+    if raw_len > OUTPUT_CAP:
+        text = _spill(text, name)
+    gate_on, gate_scope = _gate_state()
+    _audit({"at": started, "tool": name, "outcome": "ran", "exit": code,
+            "ms": int((time.time() - started) * 1000), "bytes": raw_len,
+            "spilled": raw_len > OUTPUT_CAP,
+            # The gate's state AT THE TIME, so "was the gate on?" is answerable
+            # from the record rather than from memory.
+            "gate": gate_on, "gate_scope": gate_scope if gate_on else None,
+            "cmd": " ".join(shlex.quote(x) for x in argv)[:400]})
+    if not text:
+        text = "(no output; exit {})".format(code)
+    # A refusal must LOOK like one. Gate and schema refusals already set
+    # isError, but a CLI that refused (`--status confirmed`, `--git-worktree`
+    # with no `--include`) came back isError:false, so a caller checking only
+    # that flag read a refusal as success.
+    #
+    # The exception is `findings_verify`, whose non-zero exit is a VERDICT: it
+    # means something did not reproduce, which the model must read as a result
+    # rather than as a failed call.
+    is_error = code != 0 and name != "findings_verify"
+    return text, is_error
+
+
+# ------------------------------------------------------------------ server ---
+
+def handle(req):
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        want = (req.get("params") or {}).get("protocolVersion")
+        return {"protocolVersion": want if isinstance(want, str) and want else PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                "instructions": (
+                    "Hacksor's engagement tools. Record findings with a poc, an expect AND a "
+                    "control, then findings_verify before reporting. Record surface with asset_add "
+                    "and checks with cover as you work, and run gaps before saying you are done. "
+                    "Large output is spilled to a file and summarized; search that file instead of "
+                    "reading it whole.")}
+    if m == "tools/list":
+        return {"tools": [{k: v for k, v in t.items() if not k.startswith("_")} for t in TOOLS]}
+    if m == "tools/call":
+        p = req.get("params") or {}
+        text, is_err = call_tool(p.get("name"), p.get("arguments"))
+        return {"content": [{"type": "text", "text": text}], "isError": is_err}
+    if m in ("notifications/initialized", "notifications/cancelled"):
+        return None          # notifications take no reply
+    if m == "ping":
+        return {}
+    if rid is None:
+        return None          # an unknown notification is ignored, not answered
+    raise LookupError("method not found: {}".format(m))
+
+
+def main():
+    log("serving {} tools".format(len(TOOLS)))
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue         # a malformed frame has no id to answer
+        rid = req.get("id")
+        try:
+            result = handle(req)
+        except LookupError as e:
+            if rid is not None:
+                print(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                  "error": {"code": -32601, "message": str(e)}}), flush=True)
+            continue
+        except Exception as e:
+            log("handler crashed: " + traceback.format_exc())
+            if rid is not None:
+                print(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                  "error": {"code": -32603, "message": str(e)}}), flush=True)
+            continue
+        if result is not None and rid is not None:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:
+        pass
