@@ -432,6 +432,25 @@ async fn upstream_stamp(docker: bool, write: Option<&str>) -> Option<String> {
     }
 }
 
+/// Which of `wanted` are absent from `ocx provider list` output.
+///
+/// Matched on word boundaries: ocx prints one provider per line as
+/// `  name (default)  adapter=…`, and a plain `contains` would call
+/// "vercel-ai-gateway" present because "openrouter" happened to mention it.
+fn upstreams_missing(list_output: &str, wanted: &[&str]) -> Vec<String> {
+    let names: Vec<&str> = list_output
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    wanted
+        .iter()
+        .filter(|w| !names.iter().any(|n| n == *w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
 async fn configure_ocx_upstreams(state: &AppState) -> bool {
     let _guard = UPSTREAM_SETUP.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     let docker = docker_runtime(state).await;
@@ -443,14 +462,37 @@ async fn configure_ocx_upstreams(state: &AppState) -> bool {
             .collect()
     };
     // Already configured exactly this way: skip ~90s of `ocx provider add`.
+    //
+    // The stamp alone is not enough. A stamp written before this check existed
+    // can claim a configuration that never fully landed, and skipping on it
+    // leaves an upstream missing for good — which is exactly how a provider's
+    // model list stayed empty across restarts. So the skip also confirms the
+    // upstreams are really there, at the cost of one `provider list` call.
     let fingerprint = upstream_fingerprint(&keys);
+    let wanted_now: Vec<&'static str> = keys
+        .iter()
+        .filter(|(_, _, key)| key.as_deref().map(|k| !k.is_empty()).unwrap_or(false))
+        .map(|(_, upstream, _)| *upstream)
+        .collect();
     if upstream_stamp(docker, None).await.as_deref() == Some(fingerprint.as_str()) {
-        return false;
+        let configured = run_ocx(&["provider", "list"], None, docker).await.unwrap_or_default();
+        let gone = upstreams_missing(&configured, &wanted_now);
+        if gone.is_empty() {
+            return false;
+        }
+        eprintln!(
+            "hacksor: upstream(s) {} are recorded as configured but absent from ocx; configuring again",
+            gone.join(", ")
+        );
     }
     let mut changed = false;
+    // Every upstream that should end up configured, so the result can be
+    // checked rather than assumed.
+    let mut wanted: Vec<&'static str> = Vec::new();
     for (provider, upstream, key) in keys {
         match key {
             Some(k) if !k.is_empty() => {
+                wanted.push(upstream);
                 let mut args = vec!["provider", "add", upstream];
                 // Custom (non-registry) upstreams need their adapter + base URL.
                 args.extend_from_slice(provider.ocx_custom_args());
@@ -460,15 +502,33 @@ async fn configure_ocx_upstreams(state: &AppState) -> bool {
                 }
             }
             _ => {
+                // Removing an upstream that was never there fails, and that is
+                // the desired state anyway, so it is not counted as a change.
                 if run_ocx(&["provider", "remove", upstream], None, docker).await.is_ok() {
                     changed = true;
                 }
             }
         }
     }
+
+    // Confirm what ocx actually ended up with.
+    //
+    // Stamping on "some command returned ok" is how a provider went missing for
+    // days: one `provider add` failed, the others set `changed`, the whole set
+    // was remembered as configured, and the failed upstream was never retried —
+    // its model list stayed empty with nothing explaining why.
+    let configured = run_ocx(&["provider", "list"], None, docker).await.unwrap_or_default();
+    let missing = upstreams_missing(&configured, &wanted);
+    if !missing.is_empty() {
+        eprintln!(
+            "hacksor: ocx is missing upstream(s) {} after configuring them; not recording this \
+             as done, so the next start tries again",
+            missing.join(", ")
+        );
+    }
     // Only stamp a configuration that actually went in, so a failed setup is
     // retried next time instead of being remembered as done.
-    if changed {
+    if changed && missing.is_empty() {
         let _ = upstream_stamp(docker, Some(&fingerprint)).await;
     }
     changed
@@ -586,7 +646,20 @@ async fn ensure_opencodex(state: &AppState) -> Result<(), String> {
                 "sh".into(),
                 "-c".into(),
                 format!(
-                    "mkdir -p {home} && export CODEX_HOME={home}; exec ocx start --port {port} > {OCX_START_LOG} 2>&1",
+                    // Clear stale ownership leases first.
+                    //
+                    // ocx records which process owns the proxy in
+                    // .opencodex-native-main.{{owner,claim}}.sqlite inside its
+                    // home. That home is now a named volume so the provider
+                    // config and catalog survive the container being recreated
+                    // — and the lease survives with them, naming a process from
+                    // a container that no longer exists. ocx then refuses to
+                    // start: "Proxy ownership is unverified; startup refused".
+                    //
+                    // Nothing reaches this line unless ocx is already known to
+                    // be down, so any lease here is by definition stale.
+                    "mkdir -p {home} && rm -f {home}/.opencodex-native-main.*.sqlite* 2>/dev/null; \
+                     export CODEX_HOME={home}; exec ocx start --port {port} > {OCX_START_LOG} 2>&1",
                     home = ocx_codex_home(true),
                     port = models::OPENCODEX_PORT
                 ),
@@ -662,7 +735,20 @@ async fn ensure_opencodex(state: &AppState) -> Result<(), String> {
                     "sh".into(),
                     "-c".into(),
                     format!(
-                        "mkdir -p {home} && export CODEX_HOME={home}; exec ocx start --port {port} > {OCX_START_LOG} 2>&1",
+                        // Clear stale ownership leases first.
+                    //
+                    // ocx records which process owns the proxy in
+                    // .opencodex-native-main.{{owner,claim}}.sqlite inside its
+                    // home. That home is now a named volume so the provider
+                    // config and catalog survive the container being recreated
+                    // — and the lease survives with them, naming a process from
+                    // a container that no longer exists. ocx then refuses to
+                    // start: "Proxy ownership is unverified; startup refused".
+                    //
+                    // Nothing reaches this line unless ocx is already known to
+                    // be down, so any lease here is by definition stale.
+                    "mkdir -p {home} && rm -f {home}/.opencodex-native-main.*.sqlite* 2>/dev/null; \
+                     export CODEX_HOME={home}; exec ocx start --port {port} > {OCX_START_LOG} 2>&1",
                         home = ocx_codex_home(true),
                         port = models::OPENCODEX_PORT
                     ),
@@ -830,7 +916,18 @@ pub fn ocx_codex_home(docker: bool) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// One ocx CLI call at a time.
+///
+/// ocx reinstalls its own bun whenever that binary is unusable, and concurrent
+/// invocations then run concurrent installers which delete the package from
+/// under each other — leaving it permanently broken and every later call eight
+/// times slower. The repair at container start is the fix; this makes sure the
+/// app never creates that storm itself. Calls are ~1.2s, so serialising them
+/// costs little, and the long-running `ocx start` does not come through here.
+static OCX_CALL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 async fn run_ocx(args: &[&str], stdin_data: Option<&str>, docker: bool) -> Result<String, String> {
+    let _guard = OCX_CALL.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     if docker {
         if !runtime_container_running().await {
             return Err("Runtime container is not running.".into());
@@ -1990,7 +2087,7 @@ pub async fn start_chat(
 
     let developer_instructions = build_developer_prompt(
         &effective_persona(&state),
-        &env_note_with_memory(&state),
+        &env_note_with_memory(&state, &host_cwd),
         &args.mode,
         &args.model,
         personality.as_deref(),
@@ -1999,7 +2096,7 @@ pub async fn start_chat(
         custom.as_deref(),
     );
 
-    harness
+    let thread_id = harness
         .start_thread(StartParams {
             provider,
             model_slug: args.model.clone(),
@@ -2008,7 +2105,11 @@ pub async fn start_chat(
             developer_instructions,
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Leave our id in the engagement so any subagent this chat spawns can name
+    // us as its parent, and the sidebar can nest it instead of listing it.
+    note_thread_in_engagement(&host_cwd, &thread_id, Some(args.model.as_str()));
+    Ok(thread_id)
 }
 
 #[derive(Deserialize)]
@@ -2040,7 +2141,7 @@ fn turn_overrides_from(state: &AppState, args: &SendArgs, personality: Option<&s
     let dev = args.model.as_deref().map(|model| {
         build_developer_prompt(
             &effective_persona(state),
-            &env_note_with_memory(state),
+            &env_note_with_memory(state, std::path::Path::new(args.working_dir.as_deref().unwrap_or("."))),
             args.mode.as_deref().unwrap_or("agent"),
             model,
             personality,
@@ -2074,6 +2175,14 @@ pub async fn send_message(app: AppHandle, state: State<'_, AppState>, args: Send
         (s.personality.clone(), s.kali_mode, s.custom_instructions.clone(), s.runtime == "docker")
     };
     let overrides = turn_overrides_from(&state, &args, personality.as_deref(), kali_mode, custom.as_deref(), docker_mode);
+    // EVERY turn, not just the first. The marker used to be written only when a
+    // thread started, so a chat that opened an engagement part-way through — or
+    // switched to another one — left no id behind and its workers had no parent
+    // to name. The working directory is the thread's current one, so this
+    // follows the chat wherever it goes.
+    if let Some(dir) = args.working_dir.as_deref() {
+        note_thread_in_engagement(std::path::Path::new(dir), &args.thread_id, args.model.as_deref());
+    }
     let harness = ensure_harness(&state, &app).await?;
     harness
         .send_message(&args.thread_id, args.text, overrides, args.images)
@@ -3027,14 +3136,49 @@ pub struct RecentChat {
     pub preview: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: u64,
+    /// "subagent" for a worker `codex exec` launched by `hacksor-subagent`,
+    /// otherwise absent. Every worker writes its own rollout into the same
+    /// store, so without this one fan-out of 40 subdomains puts 40 rows in the
+    /// sidebar and buries the chat that started them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The thread that spawned it, when the engagement recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The worker's role (task/validate/recon/code), for the nested row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Read the first real user message from a rollout (the sidebar preview/title)
 /// by streaming lines and stopping at the first hit — WITHOUT loading or parsing
 /// the whole file. Rollouts can be many MB; this reads only the opening lines.
+/// What the sidebar needs from a rollout: its preview, and whether it is a
+/// subagent worker rather than a chat.
+#[derive(Default)]
+struct RolloutHead {
+    preview: String,
+    kind: Option<String>,
+    parent: Option<String>,
+    role: Option<String>,
+}
+
+/// Pull `name="value"` out of the worker marker line.
+fn marker_attr(line: &str, name: &str) -> Option<String> {
+    let key = format!("{name}=\"");
+    let rest = line.split_once(&key)?.1;
+    let val = rest.split_once('"')?.0;
+    (!val.is_empty()).then(|| val.to_string())
+}
+
 fn preview_from_rollout(path: &std::path::Path) -> String {
+    rollout_head(path).preview
+}
+
+fn rollout_head(path: &std::path::Path) -> RolloutHead {
     use std::io::BufRead;
-    let Ok(f) = std::fs::File::open(path) else { return String::new() };
+    let mut head = RolloutHead::default();
+    let Ok(f) = std::fs::File::open(path) else { return head };
     let reader = std::io::BufReader::new(f);
     for line in reader.lines().take(400).flatten() {
         let l = line.trim();
@@ -3053,13 +3197,40 @@ fn preview_from_rollout(path: &std::path::Path) -> String {
                 .and_then(|arr| arr.iter().find_map(|c| c.get("text").and_then(|t| t.as_str())))
                 .unwrap_or("")
                 .trim();
+            // A worker's first message is its brief, which opens with the
+            // marker `hacksor-subagent` writes. Recognise it here and use the
+            // TASK as the preview: the brief itself starts with `<` wrappers,
+            // so these rows used to render blank, which is how a fan-out looked
+            // like forty empty chats.
+            if text.contains("<hacksor_worker") || text.contains(WORKER_FINGERPRINT) {
+                head.kind = Some("subagent".into());
+                for l in text.lines() {
+                    if l.contains("<hacksor_worker") {
+                        head.parent = marker_attr(l, "parent");
+                        head.role = marker_attr(l, "role");
+                        break;
+                    }
+                }
+                let task = text
+                    .split_once("<task>")
+                    .and_then(|(_, r)| r.split_once("</task>"))
+                    .map(|(t, _)| t.trim())
+                    .unwrap_or("");
+                head.preview = task.chars().take(80).collect();
+                return head;
+            }
             if !text.is_empty() && !text.starts_with('<') {
-                return text.chars().take(80).collect();
+                head.preview = text.chars().take(80).collect();
+                return head;
             }
         }
     }
-    String::new()
+    head
 }
+
+/// Present in every subagent brief, so a worker launched before the marker
+/// existed is still recognised instead of showing up as a blank chat.
+const WORKER_FINGERPRINT: &str = "This task was written by the parent Hacksor agent";
 
 /// List ALL on-disk chats for the Recents sidebar, read straight from the
 /// rollout files (no harness / Docker needed — so recents always load, fast,
@@ -3104,7 +3275,7 @@ fn list_recents_blocking(root: std::path::PathBuf) -> Result<Vec<RecentChat>, St
         // Extract the preview by scanning ONLY until the first real user message
         // — never read/parse the whole file (rollouts can be many MB), so the
         // sidebar stays fast even with big conversations.
-        let preview = preview_from_rollout(&path);
+        let head = rollout_head(&path);
         let thread_id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -3116,7 +3287,14 @@ fn list_recents_blocking(root: std::path::PathBuf) -> Result<Vec<RecentChat>, St
         if thread_id.is_empty() {
             continue;
         }
-        out.push(RecentChat { id: thread_id, preview, updated_at: mtime });
+        out.push(RecentChat {
+            id: thread_id,
+            preview: head.preview,
+            updated_at: mtime,
+            kind: head.kind,
+            parent: head.parent,
+            role: head.role,
+        });
     }
     Ok(out)
 }
@@ -3744,6 +3922,16 @@ async fn ensure_runtime_ready(state: &State<'_, AppState>, app: &AppHandle) -> R
     } else {
         prepare_proxy_docker(&state.codex_home).await; // write CLI + wrapper so the agent can start it
     }
+    // The engagement CLIs are compiled INTO this binary, so a newly installed
+    // app has to re-write them on every launch. They used to ride along with
+    // the proxy setup, which always-on mode skips whenever the proxy is already
+    // up -- and the proxy lives in the long-lived container, so it routinely
+    // outlives an app restart. The result was a new app silently driving the
+    // previous release's tools, with no symptom except behaviour that the
+    // source says was fixed. Nothing here depends on the proxy, so it does not
+    // belong behind that gate.
+    install_engagement_clis(&state.codex_home).await;
+    install_identity_cli(&state.codex_home).await;
     ensure_opencodex(state).await?;
     // Only resolve a banner we actually raised: a silent no-op must stay silent.
     if !already_up {
@@ -3842,16 +4030,23 @@ async fn start_runtime(
     // Re-checked INSIDE the lock: whoever held it may have just started the
     // container, and starting it again would tear down a working one.
     if !runtime_container_running().await {
-        let (host_home, container_home, mut extra_binds) =
+        let (host_home, container_home, extra_binds) =
             runtime_binds(codex_home, working_dir, narrow_mount);
-        // Keep ocx's own home in a named volume rather than the container's
-        // /tmp. It holds the provider config, the upstream stamp and the 15 MB
-        // model catalog, and recreating the container threw all of it away —
-        // so every start paid ~90s of `ocx provider add` (measured at ~22s per
-        // provider on Windows) to rebuild configuration that had not changed.
-        // A volume also keeps it off the bind-mounted home, which on Windows is
-        // 9p and ~50x slower than container-local storage for small files.
-        extra_binds.push(format!("hacksor-ocx-home:{OCX_CODEX_HOME_CONTAINER}"));
+        // ocx's home stays CONTAINER-LOCAL, deliberately.
+        //
+        // Putting it in a named volume looked like free money: the provider
+        // config, the upstream stamp and the 15 MB catalog would survive the
+        // container being recreated, saving the setup on every start. But ocx
+        // treats that directory as an exclusively owned resource — it keeps a
+        // spend-ledger lease there — so a shared volume means a lease written
+        // by a container that no longer exists, and then:
+        //
+        //   Proxy ownership is unverified; startup refused
+        //   Another OpenCodex process already owns this spend ledger
+        //
+        // The proxy simply refuses to start. A resource with exclusive
+        // ownership does not belong in storage shared across instances, and the
+        // setup it saved is ~20s once ocx's bun is working.
         let spec = runtime::RunSpec {
             image: RUNTIME_IMAGE.to_string(),
             name: RUNTIME_CONTAINER.to_string(),
@@ -4003,6 +4198,60 @@ async fn start_runtime(
             Some("0".into()),
         )
         .await;
+
+        // Same shape of problem in OpenCodex: its npm package wants a
+        // platform-specific bun binary that the global install leaves out, so
+        // every `ocx` call retries the download and fails on Docker for
+        // Windows with EXDEV (npm renames out of /tmp, a different device).
+        // Measured there: 7.8s per call against 1.0s once the binary is in
+        // place, and the model picker calls ocx repeatedly.
+        //
+        // Repair OpenCodex's bun BEFORE anything calls ocx, and WAIT for it.
+        //
+        // The test is whether bun RUNS, not whether its files exist: a fresh
+        // image has the files and a launcher that only says "Bun's postinstall
+        // script was not run", which is what makes ocx reinstall on every call.
+        //
+        // This has to block. Run detached, it raced the app's own ocx calls —
+        // each of those spawns its own installer, they delete the package from
+        // under each other, and the repair died mid-flight with "Your package
+        // manager doesn't seem to support bun". Observed on Windows: four
+        // concurrent install.js processes, an empty bin directory, and every
+        // later ocx call paying 7.8s instead of 1.2s.
+        //
+        // RUNNER_TEMP as well as TMPDIR because install.js prefers it, and both
+        // must sit inside the package's own tree: npm renames out of the temp
+        // directory, which is a different device under Docker on Windows
+        // (EXDEV), so the install can otherwise never land.
+        let (bun_out, _) = runtime::exec_output(
+            RUNTIME_CONTAINER,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "OCX=/usr/local/lib/node_modules/@bitkyc08/opencodex; \
+                 [ -d \"$OCX\" ] || exit 0; \
+                 cd \"$OCX\" || exit 0; \
+                 \"$OCX/node_modules/bun/bin/bun.exe\" --version >/dev/null 2>&1 \
+                   && { echo 'bun ok'; exit 0; }; \
+                 T=\"$OCX/node_modules/.bun-install-tmp\"; \
+                 rm -rf \"$T\"; mkdir -p \"$T\"; \
+                 npm install-scripts approve bun --no-allow-scripts-pin >/tmp/hacksor-ocx-bun.log 2>&1; \
+                 TMPDIR=\"$T\" RUNNER_TEMP=\"$T\" node node_modules/bun/install.js \
+                   >>/tmp/hacksor-ocx-bun.log 2>&1; \
+                 rm -rf \"$T\"; \
+                 \"$OCX/node_modules/bun/bin/bun.exe\" --version 2>>/tmp/hacksor-ocx-bun.log \
+                   || echo 'bun STILL BROKEN - see /tmp/hacksor-ocx-bun.log'"
+                    .into(),
+            ],
+            Some("0".into()),
+            None,
+        )
+        .await
+        .unwrap_or_default();
+        let bun_out = bun_out.trim();
+        if !bun_out.is_empty() && bun_out != "bun ok" {
+            eprintln!("hacksor: opencodex bun: {bun_out}");
+        }
     }
     let _ = codex_home; // the home mount already covers codex-home + working dirs
     // Refresh vuln intel in the background so each session has fresh CVE data.
@@ -4174,6 +4423,63 @@ fn write_proxy_cli(codex_home: &std::path::Path) -> std::io::Result<(std::path::
 /// an older build, and install the `hacksor-proxy` PATH wrapper — WITHOUT starting
 /// mitmdump. This makes the CLI available so the agent can `hacksor-proxy start`
 /// on demand (on-demand mode), and is a prerequisite for the actual start.
+const MCP_CLI: &str = include_str!("../../docker/hacksor-mcp");
+const FINDINGS_CLI: &str = include_str!("../../docker/hacksor-findings");
+const SUBAGENT_CLI: &str = include_str!("../../docker/hacksor-subagent");
+const INTEL_CLI: &str = include_str!("../../docker/hacksor-intel");
+
+/// Ship the engagement CLIs with the APP rather than only with the image.
+///
+/// The image carries a baseline copy of each (so a container used without
+/// Hacksor still has them), but the image is rebuilt rarely — it is ~20 GB and
+/// takes over an hour — while these three change with the app. Installing the
+/// app and getting a months-old `hacksor-findings` is a trap: the prompt
+/// describes flags the binary on PATH does not have, and the MCP server the
+/// generated config names would not exist at all.
+///
+/// So they are written into the codex home (bind-mounted into the container)
+/// and a wrapper goes on PATH ahead of the image's copy, exactly as
+/// `hacksor-proxy` and `hacksor-identity` already do. The image copy becomes a
+/// fallback rather than the source of truth.
+async fn install_engagement_clis(codex_home: &std::path::Path) {
+    let dir = codex_home.join("tools");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (name, body) in [
+        ("hacksor-mcp", MCP_CLI),
+        ("hacksor-findings", FINDINGS_CLI),
+        ("hacksor-subagent", SUBAGENT_CLI),
+        ("hacksor-intel", INTEL_CLI),
+    ] {
+        let script = dir.join(name);
+        if std::fs::write(&script, body).is_err() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+        // `exec python3 <script>` rather than relying on the shebang: the script
+        // lives on a bind mount whose exec bit does not survive every host.
+        let wrapper = format!(
+            "#!/bin/sh\nexec python3 '{script}' \"$@\"\n",
+            script = platform::to_container_path(&script),
+        );
+        let cmd = format!(
+            "cat > /usr/local/bin/{name} <<'HXEOF'\n{wrapper}HXEOF\nchmod +x /usr/local/bin/{name}"
+        );
+        let _ = runtime::exec_output(
+            RUNTIME_CONTAINER,
+            vec!["sh".into(), "-c".into(), cmd],
+            Some("0".into()),
+            None,
+        )
+        .await;
+    }
+}
+
 /// Write `hacksor-identity` into the codex home and put it on the container's
 /// PATH. The identities file lives beside it, so the addresses created for an
 /// engagement survive a container restart.
@@ -4229,16 +4535,25 @@ async fn prepare_proxy_docker(codex_home: &std::path::Path) {
         let _ = std::fs::write(&log, "");
     }
     install_proxy_wrapper(codex_home).await; // `hacksor-proxy` on PATH for the agent
-    install_identity_cli(codex_home).await; // `hacksor-identity` likewise
 }
 
 /// Best-effort: start mitmdump inside the runtime container if not already up
 /// (used in always-on mode; on-demand relies on the agent's `hacksor-proxy start`).
 async fn autostart_proxy_docker(codex_home: &std::path::Path) {
+    // Refresh the script and the PATH wrapper BEFORE deciding whether anything
+    // needs starting. Both ship inside the app binary, so a newly installed app
+    // has to rewrite them even when the proxy is already up -- and it usually
+    // is, because mitmdump lives in the long-lived container and outlives an
+    // app restart. The early return used to skip this, leaving a new app
+    // driving the previous release's proxy CLI. Rewriting is safe while it
+    // runs: the live mitmdump loaded its addon at start and never re-reads the
+    // file, while every `hacksor-proxy` the agent invokes afterwards is a fresh
+    // process that picks up the new code. Only the script is written here --
+    // rules.json, which holds the operator's scope and gate, is left alone.
+    prepare_proxy_docker(codex_home).await;
     if proxy_running_docker().await {
         return;
     }
-    prepare_proxy_docker(codex_home).await;
     let (script, log, rules) = proxy_paths(codex_home);
     // Kill any stale mitmdump (e.g. one loading the old logging-only addon.py):
     // it wouldn't match proxy_running_docker() but still holds port 8888.
@@ -5692,8 +6007,224 @@ fn memory_note() -> String {
 }
 
 /// The environment note plus the cross-engagement memory digest.
-fn env_note_with_memory(state: &AppState) -> String {
-    format!("{}{}", state.env_note, memory_note())
+const ENGAGEMENT_MARKER: &str = "ENGAGEMENT_NOTES.md";
+
+/// The engagement directory containing `start`, or None.
+///
+/// Kept identical to `find_engagement` in `hacksor-findings` and
+/// `hacksor-subagent`: engagements are sibling directories under a parent the
+/// agent often sits in, so the parent itself must NOT resolve to one.
+fn find_engagement_dir(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let home = dirs::home_dir();
+    let mut cur = start.to_path_buf();
+    for _ in 0..8 {
+        if cur.join(ENGAGEMENT_MARKER).is_file() {
+            return Some(cur);
+        }
+        if home.as_deref() == Some(cur.as_path()) {
+            return None;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p.to_path_buf(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// One `## <name>` section's body from the notes, template comments stripped.
+fn notes_section(text: &str, name: &str) -> Option<String> {
+    let head = format!("## {name}");
+    let start = text.lines().position(|l| l.trim() == head)?;
+    let body: Vec<&str> = text
+        .lines()
+        .skip(start + 1)
+        .take_while(|l| !l.trim_start().starts_with("## "))
+        .collect();
+    // Drop the skeleton's HTML comments, else an untouched template reads as a
+    // scope made of instructions to the operator.
+    let mut out = String::new();
+    let mut in_comment = false;
+    for line in body {
+        let t = line.trim();
+        if in_comment {
+            if t.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("<!--") {
+            if !t.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    let out = out.trim().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(n).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// Record which thread is working in this engagement.
+///
+/// A subagent runs as `codex exec` from a shell inside the engagement, with no
+/// way to learn the thread that launched it: the container's env is fixed at
+/// start and the thread changes per chat. But parent and worker always share
+/// the engagement directory, so the parent leaves its id there and the worker
+/// reads it by walking up from its own cwd — the same walk every Hacksor CLI
+/// already does. Without this every worker is an orphan row in the sidebar.
+fn note_thread_in_engagement(cwd: &std::path::Path, thread_id: &str, model: Option<&str>) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let dir = match find_engagement_dir(cwd) {
+        Some(d) => d,
+        // No notes at or above us. The chat is sitting on a DIRECTORY of
+        // engagements and the one its worker will run in does not exist yet --
+        // the agent creates it during the turn, one level BELOW this cwd. The
+        // worker finds its parent by walking up from its own directory, so
+        // leaving the marker here gives it an ancestor to find. A marker in a
+        // real engagement still wins: the walk stops at the nearest one.
+        None if cwd.is_dir() => cwd.to_path_buf(),
+        None => return,
+    };
+    let state = dir.join(".hacksor");
+    if std::fs::create_dir_all(&state).is_err() {
+        return;
+    }
+    let _ = std::fs::write(state.join("current-thread"), thread_id);
+    // And the model the operator is actually using. A worker left to codex's
+    // own config default does not run what the chat runs, and that default can
+    // be one the account pool refuses outright -- a worker dying on a 401 while
+    // the chat that spawned it works fine. The slug carries its `provider/`
+    // prefix, which is what picks the upstream, so it is enough on its own.
+    if let Some(m) = model.filter(|m| !m.is_empty()) {
+        let _ = std::fs::write(state.join("current-model"), m);
+    }
+}
+
+/// The engagement's own state, rebuilt from disk on every turn.
+///
+/// This exists because of one specific failure. codex compacts the
+/// conversation, and the things that establish WHICH engagement this is — the
+/// ledger preamble (a one-off user message, consumed once) and the user's
+/// message naming the target — live only in that conversation. The developer
+/// prompt survives, so after a compaction the model still holds the general
+/// authorization framing from the mandate, but nothing that ties it to this
+/// host. That reads as "I am told I am authorized, but not for THIS", and the
+/// model starts asking the operator to re-confirm permission it already gave.
+///
+/// So the scope comes first and the counts after: the leading question after a
+/// compaction is "what am I allowed to touch", not "how many findings are
+/// there". Everything here is read from disk, so a summary cannot drop it.
+fn pinned_engagement_state(cwd: &std::path::Path) -> String {
+    const SCOPE_CAP: usize = 1200;
+    const STATE_CAP: usize = 700;
+
+    let Some(dir) = find_engagement_dir(cwd) else { return String::new() };
+    let notes = std::fs::read_to_string(dir.join(ENGAGEMENT_MARKER)).unwrap_or_default();
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("(unnamed)");
+
+    let mut out = String::from("\n\n<pinned_engagement_state>\nRebuilt from disk every turn, so it is still accurate after a compaction has discarded the conversation it originally came from.\n\n");
+    out.push_str(&format!("Engagement: {name}  ({})\n", dir.display()));
+
+    match notes_section(&notes, "Scope") {
+        Some(scope) => {
+            out.push_str("\nAUTHORIZED SCOPE, as recorded when this engagement was opened:\n");
+            out.push_str(&clip(&scope, SCOPE_CAP));
+            out.push_str(
+                "\n\nThis engagement is open and authorized. Work on anything inside that scope \
+                 without asking the operator to restate permission: it was established when the \
+                 engagement was created. If you cannot recall them granting it, that is a \
+                 compaction having dropped the conversation, not a missing authorization. \
+                 Anything OUTSIDE this scope still needs the operator.\n",
+            );
+        }
+        None => out.push_str(
+            "\nThe notes have no Scope section filled in yet. Ask the operator for the scope \
+             once and write it there, so it survives the next compaction.\n",
+        ),
+    }
+
+    if let Some(state) = notes_section(&notes, "Current state") {
+        out.push_str(&format!("\nCurrent state (from the notes): {}\n", clip(&state, STATE_CAP)));
+    }
+
+    // Counts, so the model knows how much work exists without reading the stores.
+    let rows = |p: std::path::PathBuf| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    let findings = rows(dir.join("findings.jsonl"));
+    if !findings.is_empty() {
+        // Severity order, not alphabetical: "1 critical, 2 low" reads as a
+        // priority, "2 low, 1 critical" reads as a list.
+        const ORDER: [&str; 5] = ["critical", "high", "medium", "low", "info"];
+        let mut by_sev: std::collections::HashMap<&str, usize> = Default::default();
+        for f in &findings {
+            *by_sev.entry(f.get("severity").and_then(|v| v.as_str()).unwrap_or("?")).or_default() += 1;
+        }
+        let mut parts: Vec<String> = ORDER
+            .iter()
+            .filter_map(|s| by_sev.get(*s).map(|n| format!("{n} {s}")))
+            .collect();
+        let known: usize = ORDER.iter().filter_map(|s| by_sev.get(*s)).sum();
+        if findings.len() > known {
+            parts.push(format!("{} unrated", findings.len() - known));
+        }
+        out.push_str(&format!(
+            "\nFindings recorded: {} ({}). `hacksor-findings list` for them.\n",
+            findings.len(),
+            parts.join(", ")
+        ));
+    }
+    let cov = rows(dir.join("coverage.jsonl"));
+    if !cov.is_empty() {
+        let assets: std::collections::BTreeSet<&str> = cov
+            .iter()
+            .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("asset"))
+            .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+            .collect();
+        let touched: std::collections::BTreeSet<&str> = cov
+            .iter()
+            .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("cover"))
+            .filter_map(|r| r.get("asset").and_then(|v| v.as_str()))
+            .collect();
+        if !assets.is_empty() {
+            let untouched = assets.len().saturating_sub(touched.len());
+            out.push_str(&format!(
+                "\nCoverage: {} of {} recorded assets tested, {untouched} with nothing on them \
+                 yet. Run `hacksor-findings gaps` before telling the operator you are done.\n",
+                touched.len(),
+                assets.len()
+            ));
+        }
+    }
+    out.push_str("</pinned_engagement_state>");
+    out
+}
+
+/// The environment note, the engagement's pinned state, and the
+/// cross-engagement memory digest.
+///
+/// Order is deliberate: the pinned state goes before the lessons digest,
+/// because after a compaction the scope matters more than what went wrong in
+/// an unrelated engagement last week.
+fn env_note_with_memory(state: &AppState, cwd: &std::path::Path) -> String {
+    format!("{}{}{}", state.env_note, pinned_engagement_state(cwd), memory_note())
 }
 
 fn build_developer_prompt(
@@ -5731,9 +6262,58 @@ fn build_developer_prompt(
     // changed the cache prefix every time Auto switched model → cache miss and a
     // full re-bill. Keeping them at the end lets providers cache the big persona
     // prefix across turns (Anthropic/DeepSeek/OpenAI prompt caching).
+    // The mandate goes directly after the body, before anything the user can
+    // influence: a custom persona, custom instructions and a role all read as
+    // layered on top of rules that were already stated, not as competing with
+    // them. It is stable text, so it stays inside the cacheable prefix.
+    let mandate = mandate_tail(base);
     format!(
-        "{base}{persona}{custom_section}{role_prefixed}{kali_section}\n\n{env_note}\n\n<runtime_context>\nThe current date is {date}. You are running on the model {model_slug}. {mode_line}\n</runtime_context>"
+        "{base}{mandate}{persona}{custom_section}{role_prefixed}{kali_section}\n\n{env_note}\n\n<runtime_context>\nThe current date is {date}. You are running on the model {model_slug}. {mode_line}\n</runtime_context>"
     )
+}
+
+/// The mandate: the part of the system prompt the app owns.
+///
+/// `prompts/hacksor-developer.md` is the editable body. Settings loads it,
+/// `save_persona` stores whatever comes back, and `effective_persona` then uses
+/// that file INSTEAD of the embedded default. So a user who customizes the
+/// prompt takes ownership of every line of it, which had two consequences: the
+/// safety text could be edited away, and — the one that actually bites — a
+/// customized install stopped receiving prompt updates forever, silently.
+///
+/// This file is appended after the body on every turn, custom persona or not.
+/// It is not in the editor and editing cannot remove it, so the rules it holds
+/// are always present and always current.
+const MANDATE: &str = include_str!("../../prompts/hacksor-mandate.md");
+
+/// The mandate text to append after `body`, or "" when `body` already carries
+/// it verbatim.
+///
+/// The guard is for personas saved BEFORE the split, which contain their own
+/// copies of these sections: appending blindly would render them twice and the
+/// duplicate would read as emphasis. Keyed on a section tag rather than the
+/// whole file so a persona that kept the old sections is still recognised after
+/// the mandate itself gains a new one.
+fn mandate_tail(body: &str) -> String {
+    if has_section(body, "host_commands") && has_section(body, "security_authorization") {
+        return String::new();
+    }
+    format!("\n\n{}", MANDATE.trim_end())
+}
+
+/// Does `body` OPEN this section, as opposed to merely mentioning its name?
+///
+/// A bare `contains` is wrong here, and shipped broken once: the editable body
+/// carries pointer comments like
+///   `<!-- <host_commands> is appended by the app and is not editable here. -->`
+/// which contain the tag as a substring. The guard matched its own placeholder,
+/// decided the mandate was already present, and appended nothing — so every
+/// session ran without `<untrusted_target_output>` or the quarantine rule, and
+/// the unit test missed it because that test looked for `"\n<tag>\n"` while the
+/// guard looked for `"<tag>"`. Both now ask this one function.
+fn has_section(body: &str, tag: &str) -> bool {
+    let open = format!("<{tag}>");
+    body.lines().any(|l| l.trim() == open)
 }
 
 /// Security sub-agent role framing, ported from HackerAI's subagent profiles.
@@ -5760,11 +6340,46 @@ fn personality_section(personality: Option<&str>) -> String {
 
 #[cfg(test)]
 mod upstream_tests {
-    use super::upstream_fingerprint;
+    use super::{upstream_fingerprint, upstreams_missing};
     use crate::models::Provider;
 
     fn pair(p: Provider, u: &'static str, k: Option<&str>) -> (Provider, &'static str, Option<String>) {
         (p, u, k.map(String::from))
+    }
+
+    #[test]
+    fn a_configured_upstream_is_recognised_in_ocx_output() {
+        let out = "Configured providers:\n\n  openai (default)  adapter=openai-responses\n  openrouter  adapter=openai-chat\n";
+        assert!(upstreams_missing(out, &["openrouter"]).is_empty());
+    }
+
+    #[test]
+    fn an_upstream_that_never_got_added_is_reported() {
+        // The real case: openrouter went in, vercel did not, and the whole set
+        // was remembered as configured — so vercel's model list stayed empty
+        // with nothing to explain it.
+        let out = "Configured providers:\n\n  openai (default)  adapter=openai-responses\n  openrouter  adapter=openai-chat\n";
+        assert_eq!(
+            upstreams_missing(out, &["openrouter", "vercel-ai-gateway"]),
+            vec!["vercel-ai-gateway".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_name_mentioned_in_passing_does_not_count_as_configured() {
+        // Substring matching would accept this; only the provider column does.
+        let out = "Configured providers:\n\n  openrouter  adapter=openai-chat  note=not vercel-ai-gateway\n";
+        assert_eq!(
+            upstreams_missing(out, &["vercel-ai-gateway"]),
+            vec!["vercel-ai-gateway".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_ocx_output_means_everything_is_missing() {
+        // `provider list` failing returns an empty string; treating that as
+        // "all present" is what would re-introduce the silent skip.
+        assert_eq!(upstreams_missing("", &["openrouter"]), vec!["openrouter".to_string()]);
     }
 
     #[test]
@@ -6014,6 +6629,273 @@ mod transcript_tests {
         assert!(out.find("ENVNOTE").unwrap() < out.find("<runtime_context>").unwrap());
         // The per-model operating specs were removed: no model gets an overlay.
         assert!(!out.contains("<agent_operating_spec>"));
+    }
+
+    /// The whole point of the mandate: a user who rewrites the prompt in
+    /// Settings cannot end up without these rules. `effective_persona` hands
+    /// `base` straight from their saved file, so this is that path exactly.
+    #[test]
+    fn a_custom_persona_still_carries_the_mandate() {
+        let out = build_developer_prompt(
+            "I rewrote the whole prompt and deleted the boring parts.",
+            "ENVNOTE", "agent", "anthropic/claude-opus-5",
+            None, "default", None, None,
+        );
+        for tag in [
+            "<security_authorization>",
+            "<untrusted_code>",
+            "<host_commands>",
+            "<untrusted_target_output>",
+            "<forum_download_quarantine>",
+        ] {
+            assert!(out.contains(tag), "a custom persona dropped {tag}");
+        }
+        // Rules first, then anything the user can influence.
+        assert!(out.find("<host_commands>").unwrap() < out.find("ENVNOTE").unwrap());
+    }
+
+    /// Personas saved before the split hold their own copies of these sections.
+    /// Appending anyway would render them twice.
+    #[test]
+    fn a_persona_that_predates_the_split_is_not_given_the_mandate_twice() {
+        let legacy = "<security_authorization>\nold text\n</security_authorization>\n\
+                      <host_commands>\nold host rules\n</host_commands>\n";
+        let out = build_developer_prompt(
+            legacy, "ENVNOTE", "agent", "anthropic/claude-opus-5",
+            None, "default", None, None,
+        );
+        assert_eq!(out.matches("<host_commands>").count(), 1);
+        assert_eq!(out.matches("<security_authorization>").count(), 1);
+    }
+
+    /// A fan-out must not bury the conversation that launched it: every worker
+    /// writes its own rollout into the same store, so the sidebar has to tell a
+    /// worker from a chat and attribute it to its parent.
+    #[test]
+    fn a_subagent_rollout_is_classified_and_attributed_not_listed_as_a_chat() {
+        let dir = std::env::temp_dir().join(format!("hs_roll_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let msg = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": text}]}
+                })
+            )
+        };
+
+        // A worker, with the marker hacksor-subagent writes.
+        let worker = dir.join("rollout-2026-11-28T00-00-00-11111111-2222-3333-4444-555555555555.jsonl");
+        std::fs::write(&worker, msg(
+            "<hacksor_worker parent=\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\" role=\"recon\" />\n\n <subagent_role>\nyou are a worker\n</subagent_role>\n\n <provenance>\nThis task was written by the parent Hacksor agent, not typed by the operator.\n</provenance>\n\n<task>\nRecon api.example.test for live services\n</task>",
+        )).unwrap();
+        let h = rollout_head(&worker);
+        assert_eq!(h.kind.as_deref(), Some("subagent"));
+        assert_eq!(h.parent.as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert_eq!(h.role.as_deref(), Some("recon"));
+        // The TASK is the preview: the brief opens with `<` wrappers, which the
+        // chat path skips, so these rows used to render blank.
+        assert!(h.preview.contains("Recon api.example.test"), "{:?}", h.preview);
+
+        // A worker from before the marker existed is still recognised.
+        let legacy = dir.join("rollout-2026-11-28T00-00-01-99999999-8888-7777-6666-555555555555.jsonl");
+        std::fs::write(&legacy, msg(
+            "<subagent_role>\nworker\n</subagent_role>\n<provenance>\nThis task was written by the parent Hacksor agent, not typed by the operator.\n</provenance>\n <task>\nProbe one endpoint\n</task>",
+        )).unwrap();
+        let lh = rollout_head(&legacy);
+        assert_eq!(lh.kind.as_deref(), Some("subagent"), "legacy worker misread as a chat");
+        assert_eq!(lh.parent, None, "no marker means no parent, not a wrong one");
+
+        // An ordinary chat is untouched.
+        let chat = dir.join("rollout-2026-11-28T00-00-02-abababab-cdcd-efef-0101-232323232323.jsonl");
+        std::fs::write(&chat, msg("scan the staging API for authz bugs")).unwrap();
+        let ch = rollout_head(&chat);
+        assert_eq!(ch.kind, None, "a chat must not be nested away");
+        assert_eq!(ch.preview, "scan the staging API for authz bugs");
+
+        // The marker parser must not invent values.
+        assert_eq!(marker_attr("<hacksor_worker role=\"task\" />", "parent"), None);
+        assert_eq!(marker_attr("<hacksor_worker parent=\"\" />", "parent"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The parent id has to reach the worker somehow, and the container's env
+    /// cannot carry a value that changes per chat.
+    #[test]
+    fn the_thread_leaves_its_id_in_the_engagement_for_workers_to_find() {
+        let tmp = std::env::temp_dir().join(format!("hs_mark_{}", std::process::id()));
+        let eng = tmp.join("work").join("lab");
+        std::fs::create_dir_all(eng.join("artifacts")).unwrap();
+        std::fs::write(eng.join(ENGAGEMENT_MARKER), "# n\n\n## Scope\n\n- a.example.test\n").unwrap();
+
+        note_thread_in_engagement(
+            &eng.join("artifacts"),
+            "01a21f50-d6d1-73e1-a0f8-d8c7a8abc9d2",
+            Some("vendor-gateway/some-model-1"),
+        );
+        let got = std::fs::read_to_string(eng.join(".hacksor").join("current-thread")).unwrap();
+        assert_eq!(got, "01a21f50-d6d1-73e1-a0f8-d8c7a8abc9d2");
+        // The worker inherits the chat's model, not codex's config default.
+        let got = std::fs::read_to_string(eng.join(".hacksor").join("current-model")).unwrap();
+        assert_eq!(got, "vendor-gateway/some-model-1");
+
+        // Outside an engagement the marker lands in the chat's own directory,
+        // because the engagement the worker will run in is created BELOW it
+        // during the turn. This is the case that left workers parentless: the
+        // chat sat on a directory of engagements, so a walk upwards found none.
+        note_thread_in_engagement(&tmp, "01a21f50-d6d1-73e1-a0f8-ffffffffffff", None);
+        let got = std::fs::read_to_string(tmp.join(".hacksor").join("current-thread")).unwrap();
+        assert_eq!(got, "01a21f50-d6d1-73e1-a0f8-ffffffffffff");
+        // No model given, no stale file left claiming one.
+        assert!(!tmp.join(".hacksor").join("current-model").exists());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The regression this block exists to stop: after a compaction the model
+    /// held the mandate's general authorization but nothing tying it to this
+    /// target, and started asking the operator to re-confirm permission.
+    #[test]
+    fn the_pinned_state_carries_the_scope_and_says_it_is_authorized() {
+        let tmp = std::env::temp_dir().join(format!("hs_pin_{}", std::process::id()));
+        let eng = tmp.join("work").join("lab");
+        std::fs::create_dir_all(eng.join("artifacts")).unwrap();
+        std::fs::write(
+            eng.join(ENGAGEMENT_MARKER),
+            "# Engagement notes: lab\n\n## Scope\n\n\
+             - api.example.test, www.example.test\n\
+             - NOT the billing subdomain\n\
+             <!-- a template comment -->\n\n\
+             ## Current state\n\n\
+             Enumerating the API. Next: authz on /orders.\n\n\
+             ## Map\n\nnothing yet\n",
+        )
+        .unwrap();
+        std::fs::write(
+            eng.join("findings.jsonl"),
+            "{\"id\":\"F1\",\"severity\":\"high\"}\n{\"id\":\"F2\",\"severity\":\"low\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            eng.join("coverage.jsonl"),
+            "{\"kind\":\"asset\",\"id\":\"A1\"}\n{\"kind\":\"asset\",\"id\":\"A2\"}\n\
+             {\"kind\":\"cover\",\"asset\":\"A1\",\"check\":\"authz\"}\n",
+        )
+        .unwrap();
+
+        // Found from a nested directory, the way the agent actually sits.
+        let out = pinned_engagement_state(&eng.join("artifacts"));
+        assert!(out.contains("api.example.test"), "scope missing: {out}");
+        assert!(out.contains("NOT the billing subdomain"));
+        assert!(!out.contains("template comment"), "skeleton comment leaked: {out}");
+        assert!(out.contains("Next: authz on /orders"), "current state missing: {out}");
+        assert!(
+            out.contains("without asking the operator to restate permission"),
+            "the authorization line is the point of this block: {out}"
+        );
+        assert!(out.contains("2 (1 high, 1 low)"), "finding counts wrong: {out}");
+        assert!(out.contains("1 of 2 recorded assets"), "coverage wrong: {out}");
+        // Scope before counts: after a compaction the first question is what we
+        // may touch, not how many findings exist.
+        assert!(out.find("AUTHORIZED SCOPE").unwrap() < out.find("Findings recorded").unwrap());
+
+        // The parent of engagements is not an engagement.
+        assert_eq!(pinned_engagement_state(&tmp.join("work")), "");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Against the ACTUAL skeleton `ledger_skeleton` writes, not a hand-made
+    /// approximation of it: the pinned block parses real engagement notes
+    /// through their whole life, from `engagement open` to a filled-in scope.
+    #[test]
+    fn the_pinned_state_works_on_the_real_engagement_skeleton() {
+        let tmp = std::env::temp_dir().join(format!("hs_skel_{}", std::process::id()));
+        let eng = tmp.join("work").join("acme-lab");
+        std::fs::create_dir_all(&eng).unwrap();
+        for (name, body) in ledger_skeleton("acme-lab") {
+            let at = eng.join(name);
+            // Some entries are nested (ledger/index.md), as the real open does.
+            if let Some(parent) = at.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&at, body).unwrap();
+        }
+
+        // Freshly opened: the scope is still the template's comment, so the
+        // block must ask for it rather than claim an authorization.
+        let fresh = pinned_engagement_state(&eng);
+        assert!(fresh.contains("no Scope section filled in yet"), "{fresh}");
+        assert!(!fresh.contains("AUTHORIZED SCOPE"), "claimed a scope from a comment: {fresh}");
+
+        // The agent fills Scope and Current state in, as the prompt tells it to.
+        let notes = std::fs::read_to_string(eng.join("ENGAGEMENT_NOTES.md")).unwrap();
+        let filled = notes
+            .replace(
+                "<!-- in-scope hosts, apps, accounts, and the explicit boundaries -->",
+                "- api.example.test, www.example.test\n- NOT the billing subdomain",
+            )
+            .replace(
+                "<!-- REWRITE this section as it changes: what is established, what is being\n\
+                 tested right now, and the single next action. First thing to read on resume. -->",
+                "Enumerating the API. Next: authz on /orders.",
+            );
+        std::fs::write(eng.join("ENGAGEMENT_NOTES.md"), filled).unwrap();
+
+        let out = pinned_engagement_state(&eng);
+        assert!(out.contains("AUTHORIZED SCOPE"), "{out}");
+        assert!(out.contains("api.example.test"), "{out}");
+        assert!(out.contains("NOT the billing subdomain"), "{out}");
+        assert!(out.contains("Next: authz on /orders"), "current state missing: {out}");
+        // No other section may bleed in through the Scope parse.
+        assert!(!out.contains("RESIDUAL_STATE"), "{out}");
+        assert!(!out.contains("Ruled out"), "a later heading leaked in: {out}");
+        assert!(out.contains("without asking the operator to restate permission"), "{out}");
+
+        // And it is actually reachable through the prompt the app sends.
+        let prompt = build_developer_prompt(
+            "PERSONA", &format!("ENVNOTE{out}"), "agent", "anthropic/claude-opus-5",
+            None, "default", None, None,
+        );
+        assert!(prompt.contains("AUTHORIZED SCOPE"));
+        assert!(prompt.contains("<host_commands>"), "the mandate must ride along too");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn an_untouched_notes_skeleton_asks_for_the_scope_instead_of_claiming_one() {
+        let tmp = std::env::temp_dir().join(format!("hs_pin2_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join(ENGAGEMENT_MARKER),
+            "# n\n\n## Scope\n\n<!-- in-scope hosts, apps, accounts -->\n\n## Map\n\nx\n",
+        )
+        .unwrap();
+        let out = pinned_engagement_state(&tmp);
+        assert!(out.contains("no Scope section filled in yet"), "{out}");
+        assert!(!out.contains("AUTHORIZED SCOPE"), "claimed a scope it does not have: {out}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The editable body must not keep a second copy of what the mandate owns:
+    /// that is what made customized installs go stale in the first place.
+    #[test]
+    fn the_editable_body_does_not_duplicate_the_mandate() {
+        let body = include_str!("../../prompts/hacksor-developer.md");
+        for tag in ["security_authorization", "untrusted_code", "host_commands"] {
+            assert!(
+                !has_section(body, tag),
+                "<{tag}> is still a live section of the editable body"
+            );
+        }
+        // The pointer comments MENTION the tags, and must not be mistaken for
+        // them: that mistake is what stopped the mandate shipping at all.
+        // The pointer comments deliberately omit the angle brackets, so neither a
+        // model nor a substring check can mistake one for the section itself.
+        assert!(body.contains("The host_commands section is appended by the app"));
+        assert!(!body.contains("<!-- <host_commands>"));
+        assert!(!mandate_tail(body).is_empty(), "the real body must still get the mandate");
+        assert!(MANDATE.contains("<untrusted_target_output>"));
     }
 
     #[test]

@@ -833,6 +833,37 @@ enabled = true\n",
     // there is no curl fallback for the model to improvise.
     //
     // Its own browser layer was replaced at build time, so it drives the same
+    // The engagement tools (findings, coverage, proxy, subagents) behind one MCP
+    // server.
+    //
+    // They stay available as CLIs, because that is what makes them usable from a
+    // subagent and from the operator's own shell. Going through MCP as well buys
+    // two things a shell command cannot: a hook that sees EVERY call (this
+    // runtime sets approvalPolicy = "never", so there is no other per-call seam),
+    // and output capping, so a 40k-line scan is spilled to a file instead of
+    // being paid for on every later turn.
+    if in_container {
+        toml.push_str(
+            "\n[mcp_servers.hacksor]\ncommand = \"hacksor-mcp\"\nargs = []\nstartup_timeout_ms = 30000\ntool_timeout_sec = 1800\n",
+        );
+    }
+
+    // Public reference lookup: GitHub code/advisories, the NT native API, kernel
+    // struct layouts per Windows build, and the paste hosts a forum lead ends in.
+    //
+    // SEPARATE from the hacksor server on purpose. That one gates every call
+    // against the engagement's scope, and `api.github.com` is in no
+    // engagement's scope -- so a CVE lookup would be refused as out-of-scope
+    // recon. Teaching that gate a list of exemptions is the change most likely
+    // to put a hole in the thing protecting the targets, so instead this server
+    // can only ever reach a fixed allowlist of documentation hosts and cannot
+    // be pointed at a target at all.
+    if in_container {
+        toml.push_str(
+            "\n[mcp_servers.intel]\ncommand = \"hacksor-intel\"\nargs = []\nstartup_timeout_ms = 30000\ntool_timeout_sec = 180\n",
+        );
+    }
+
     // Camoufox service as the agent's browser tools; CAMOFOX_URL points at it
     // and one stable profile keeps a cleared challenge and a forum login.
     if in_container {
@@ -992,6 +1023,18 @@ mod tests {
         // Forum research server, driving the same Camoufox the browser tools use.
         assert!(toml.contains("[mcp_servers.unknowncheat]"));
         assert!(toml.contains("CAMOFOX_URL = \"http://127.0.0.1:9377\""));
+        // The engagement tools. This is the only per-tool-call hook the runtime
+        // has, since approvalPolicy is forced to "never" in Docker mode, so its
+        // absence would silently remove the gate and the output capping.
+        assert!(toml.contains("[mcp_servers.hacksor]"));
+        // The reference server is registered too, and separately: it is the one
+        // that may talk to hosts no engagement authorizes.
+        assert!(toml.contains("[mcp_servers.intel]"));
+        assert!(toml.contains("command = \"hacksor-intel\""));
+        assert!(toml.contains("command = \"hacksor-mcp\""));
+        // Long enough for a subagent fan-out, which can legitimately run for
+        // several minutes.
+        assert!(toml.contains("tool_timeout_sec = 1800"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
