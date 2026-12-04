@@ -1,3 +1,10 @@
+# [1.27.0](https://github.com/louislafosse/hacksor/compare/v1.26.0...v1.27.0) (2026-12-04)
+
+
+### Features
+
+* **xss:** confirm reflected and DOM XSS in a real browser ([a9470fc](https://github.com/louislafosse/hacksor/commit/a9470fcc8d324f420f2a97d13304250f75db14b0))
+
 # [1.26.0](https://github.com/louislafosse/hacksor/compare/v1.25.0...v1.26.0) (2026-11-28)
 
 
