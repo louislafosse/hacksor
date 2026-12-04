@@ -49,6 +49,7 @@ BIN = "/usr/local/bin"
 FINDINGS = os.environ.get("HACKSOR_FINDINGS_BIN", os.path.join(BIN, "hacksor-findings"))
 PROXY = os.environ.get("HACKSOR_PROXY_BIN", os.path.join(BIN, "hacksor-proxy"))
 SUBAGENT = os.environ.get("HACKSOR_SUBAGENT_BIN", os.path.join(BIN, "hacksor-subagent"))
+XSS = os.environ.get("HACKSOR_XSS_BIN", os.path.join(BIN, "hacksor-xss"))
 
 # Results larger than this are spilled to a file. Chosen so an ordinary
 # findings list or history page never spills, and a scan dump always does.
@@ -222,7 +223,16 @@ def _proxy_rules():
         except (OSError, ValueError):
             pass
     if path != _RULES_CACHE["path"]:
-        log("scope rules: {}".format(path or "none found (the always-refused floor still applies)"))
+        # `~`-relative, so the line an operator pastes into a report does not
+        # carry their account name out of the machine. Which policy file is in
+        # force stays visible, which is the point of printing it at all.
+        shown = path
+        if shown:
+            home = os.path.expanduser("~")
+            if home and shown.startswith(home):
+                shown = "~" + shown[len(home):]
+        log("scope rules: {}".format(
+            shown or "none found (the always-refused floor still applies)"))
     _RULES_CACHE.update(value=rules, path=path, mtime=mtime)
     return rules
 
@@ -438,9 +448,11 @@ def _gate(tool, args):
                 "Tool: {}  Host: {}\n"
                 "Cloud-metadata and link-local addresses are refused always. A host is in scope "
                 "if it is in the proxy list (`hacksor-proxy scope list`) OR in the engagement "
-                "notes' Scope section. If this host IS authorized, add it to one of those; do not "
+                "notes' Scope section. If this host IS authorized, authorize it explicitly:\n"
+                "  hacksor-proxy scope add {}\n"
+                "(that is additive; it does not remove anything already in the list). Do not "
                 "route around this."
-                ).format(reason, tool, host)
+                ).format(reason, tool, host, host)
 
     # The floor, which cannot be switched off or fail to load.
     for h in candidates:
@@ -710,6 +722,26 @@ tool("gaps",
      _obj({"json": B("machine-readable")}),
      lambda a: [FINDINGS, "gaps"] + _flag(a, "json"))
 
+# --- xss ---
+
+tool("xss_scan",
+     "Confirm reflected/DOM XSS in a real browser. Probes each parameter with a canary, learns "
+     "which characters survive, reads the syntactic context the value lands in, and tries only "
+     "payloads that context can execute -- then PROVES execution in Camoufox. A finding here "
+     "means the payload ran, not that the input was echoed, so there is nothing to triage. "
+     "Reflections it cannot prove are reported as notes with the reason, which is usually a "
+     "filtered character. Record a hit with findings_add using the proof_url it gives you.",
+     _obj({"url": S("target URL, with its parameters"),
+           "params": S("extra parameter names to test even if the URL lacks them, comma-separated"),
+           "vector": S("query,fragment (default both)"),
+           "delay": I("ms between navigations (default 300); raise it against a rate limiter"),
+           "max_payloads": I("cap attempts per context; 0 (default) tries every expressible one"),
+           "engagement": S("the engagement whose Scope section also authorizes this host"),
+           "json": B("machine-readable")},
+          ["url"]),
+     lambda a: [XSS, "-u", a["url"]] + _engagement(a) + _flag(a, "params") + _flag(a, "vector")
+               + _flag(a, "delay") + _flag(a, "max_payloads") + _flag(a, "json"))
+
 # --- proxy ---
 
 tool("proxy_history", "Captured HTTP flows, filtered.",
@@ -831,7 +863,12 @@ def _validate(schema, args):
     props = schema.get("properties", {})
     for req in schema.get("required", []):
         if args.get(req) in (None, "", []):
-            return "missing required field {!r}".format(req)
+            # Name the options too, as this function's whole point. Without
+            # them `proxy_scope` with no arguments answered "missing required
+            # field 'op'" and left the caller to guess what an op is.
+            enum = (props.get(req) or {}).get("enum")
+            return "missing required field {!r}{}".format(
+                req, ". One of: " + ", ".join(enum) if enum else "")
     for k, v in args.items():
         if k not in props:
             return "unknown field {!r}. Allowed: {}".format(k, ", ".join(sorted(props)))

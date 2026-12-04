@@ -4427,6 +4427,7 @@ const MCP_CLI: &str = include_str!("../../docker/hacksor-mcp");
 const FINDINGS_CLI: &str = include_str!("../../docker/hacksor-findings");
 const SUBAGENT_CLI: &str = include_str!("../../docker/hacksor-subagent");
 const INTEL_CLI: &str = include_str!("../../docker/hacksor-intel");
+const XSS_CLI: &str = include_str!("../../docker/hacksor-xss");
 
 /// Ship the engagement CLIs with the APP rather than only with the image.
 ///
@@ -4451,6 +4452,7 @@ async fn install_engagement_clis(codex_home: &std::path::Path) {
         ("hacksor-findings", FINDINGS_CLI),
         ("hacksor-subagent", SUBAGENT_CLI),
         ("hacksor-intel", INTEL_CLI),
+        ("hacksor-xss", XSS_CLI),
     ] {
         let script = dir.join(name);
         if std::fs::write(&script, body).is_err() {

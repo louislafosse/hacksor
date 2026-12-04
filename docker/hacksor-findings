@@ -705,15 +705,27 @@ def cmd_clear(a):
 
 
 def _match(text, pattern):
-    """Regex, falling back to a literal substring when the pattern is not valid
-    regex. A PoC expectation is usually a snippet of a response body, and
-    demanding escaped regex would be a trap."""
+    """Literal substring FIRST, then regex.
+
+    Regex-first was the trap. Most snippets of a response body are also valid
+    regex that means something else entirely: the XSS expectation
+    `<svg onload=alert(1)>` is a valid pattern matching `<svg onload=alert1>`,
+    which appears nowhere, so a genuine finding came back DISPROVEN and the
+    operator had to write `alert\\(1\\)` to get the truth. The old fallback
+    never fired because the pattern was not INVALID, just wrong.
+
+    Literal first can only turn a miss into a hit, never a hit into a miss, so
+    it cannot manufacture a false DISPROVEN -- which is the failure that
+    matters here.
+    """
     if not pattern:
         return None
+    if pattern in text:
+        return True
     try:
         return re.search(pattern, text, re.S) is not None
     except re.error:
-        return pattern in text
+        return False
 
 
 def _run(cmd, timeout):

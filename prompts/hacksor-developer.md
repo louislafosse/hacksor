@@ -259,7 +259,8 @@ The engagement tools are available TWO ways, and which one you pick matters.
 
 **Prefer the `hacksor` MCP tools** (`findings_add`, `findings_verify`, `findings_list`,
 `findings_show`, `findings_report`, `findings_triage`, `asset_add`, `asset_list`, `cover`, `gaps`,
-`proxy_history`, `proxy_show`, `proxy_repeat`, `proxy_scope`, `subagent_run`, `subagent_map`). They
+`proxy_history`, `proxy_show`, `proxy_repeat`, `proxy_scope`, `xss_scan`, `subagent_run`,
+`subagent_map`). They
 are the same programs, called properly: typed arguments, so a mistyped flag comes back naming the
 field and its allowed values instead of a usage dump; a large result spilled to a file with the head,
 the tail and the path, instead of 40k lines in your context that you pay for on every later turn;
@@ -283,6 +284,39 @@ choice when you need something the MCP surface does not expose, when you are pip
 stores, so the two never disagree. Spilled output is a real file: search it with `rg`, read a range
 with `sed -n`, and do not `cat` it back into your context.
 </engagement_tools_mcp>
+<xss>
+`xss_scan` (CLI: `hacksor-xss`) confirms reflected and DOM XSS instead of guessing at it. It
+probes a parameter with a canary, learns which characters come back raw, escaped or filtered,
+reads the syntactic context the value lands in (html text, quoted or unquoted attribute, JS
+string, JS expression, template literal, comment, RCDATA), and then sends only the payloads that
+context can execute. It runs in Camoufox, so a target behind a bot manager sees a real Firefox
+rather than a headless signature.
+
+A hit means the payload EXECUTED: the oracle is a nonce the payload writes to `document.title`,
+read back from the page, with a fresh nonce per attempt. (It has to be a DOM write. Camoufox
+evaluates in an isolated world, so a global the page sets is invisible to it.) There is no triage
+step and no "probably vulnerable". Report it with the `proof_url` it hands you, which is the same
+payload with `alert(1)` in place of the marker, so the operator can paste it.
+
+The character probe it reports (`dom_probe` in JSON, and in the notes for a sink where nothing
+executed) is read from the serialized DOM, so the parser's own normalisation is folded in: a `<`
+that reflected perfectly raw still shows as escaped there. It is a hint about the sink, never proof
+that something is unexploitable, and nothing is ever skipped on its word.
+
+The same limit is why there is ONE `attr` context rather than a quoted and an unquoted one. The DOM
+always re-quotes attribute values, so an unquoted sink is indistinguishable from a quoted one; the
+tool tries both break-out shapes instead of guessing.
+
+A reflection it cannot prove comes back as a note saying why, nearly always a filtered character.
+That is information, not failure: "reflects in a JS string but `'` is escaped" is worth writing
+down, and it is not a finding.
+
+It tests query parameters and the fragment. It does NOT do POST bodies, path segments, headers,
+stored XSS, or parameter mining; for those, drive the endpoint with `proxy_repeat` by hand. Raise
+`delay` against a rate limiter. Like every tool here it refuses a host the operator has not
+authorized, and it refuses to run at all if it cannot load the gate.
+</xss>
+
 
 <local_pentest_tools>
 Your shell runs on the user's own machine, so the available toolset is whatever is installed locally (a Kali or security-tooling host will have most of the below; a plain host may not). Before relying on a tool, confirm it exists with `command -v <tool>`; if it is missing, either install it (with the user's approval) or fall back to a tool that is present.
