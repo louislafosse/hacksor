@@ -1,3 +1,10 @@
+# [1.28.0](https://github.com/louislafosse/hacksor/compare/v1.27.0...v1.28.0) (2026-12-21)
+
+
+### Features
+
+* **providers:** add NEAR AI, and give every model its real context window ([4296a5b](https://github.com/louislafosse/hacksor/commit/4296a5bfe3c825abf828951bc134f2e9979ddcc5))
+
 # [1.27.0](https://github.com/louislafosse/hacksor/compare/v1.26.0...v1.27.0) (2026-12-04)
 
 
