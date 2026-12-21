@@ -207,6 +207,7 @@ type SettingsView = {
   has_vercel_key: boolean;
   has_cheaper_inference_key: boolean;
   has_abliteration_key: boolean;
+  has_near_ai_key: boolean;
   personality: string | null;
   custom_instructions: string | null;
   working_dir: string;
@@ -410,7 +411,7 @@ const state = {
   auto: false,
   effort: "high",
   permission: "full_access" as "full_access" | "ask_approval" | "auto_review" | "read_only",
-  keys: { openrouter: false, vercel: false, cheaperInference: false, abliteration: false },
+  keys: { openrouter: false, vercel: false, cheaperInference: false, abliteration: false, nearAi: false },
   personality: null as string | null,
   customInstructions: "",
   workingDir: "",
@@ -1397,6 +1398,7 @@ const PROVIDER_SUB: Record<string, string> = {
   vercel: "Vercel's model gateway",
   cheaper_inference: "Low-cost OpenAI-compatible gateway",
   abliteration: "Abliterated models · no refusals",
+  near_ai: "Private inference in a TEE",
   opencodex: "Route to any provider via OpenCodex",
 };
 function openModelMenu() {
@@ -1429,6 +1431,9 @@ function openModelMenu() {
     for (const { id, btn, display } of provBtns) {
       const active = id === state.provider;
       btn.classList.toggle("active", active);
+      // The blurb is truncated to keep every provider on one row; hover shows it whole.
+      const sub = PROVIDER_SUB[id] ?? "";
+      btn.title = sub ? `${display} · ${sub}` : display;
       btn.innerHTML =
         `<span class="po-radio">${active ? "●" : "○"}</span>` +
         `<span class="po-text"><span class="po-name">${escapeHtml(display)}</span>` +
@@ -2582,7 +2587,7 @@ async function boot() {
   state.warnWithoutVpn = s.warn_without_vpn !== false;
   state.allowHostCommands = s.allow_host_commands === true;
   state.limitRuntimeMount = !!s.limit_runtime_mount;
-  state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key };
+  state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key, nearAi: s.has_near_ai_key };
 
   // Restore saved composer preferences.
   const prefs = loadPrefs();
@@ -2730,6 +2735,7 @@ function hasKeyFor(prov: string): boolean {
     // opened Settings for the wrong provider).
     case "cheaper_inference": return state.keys.cheaperInference;
     case "abliteration": return state.keys.abliteration;
+    case "near_ai": return state.keys.nearAi;
     default: return state.keys.openrouter;
   }
 }
@@ -2917,6 +2923,7 @@ async function loadModels() {
   if ((state.provider === "vercel" && !state.keys.vercel) ||
       (state.provider === "cheaper_inference" && !state.keys.cheaperInference) ||
       (state.provider === "abliteration" && !state.keys.abliteration) ||
+      (state.provider === "near_ai" && !state.keys.nearAi) ||
       (state.provider === "openrouter" && !state.keys.openrouter)) {
     state.models = [];
     updateChips();
@@ -6387,7 +6394,7 @@ function openSettings(force = false) {
       </div>
 
       <div class="tab-pane" data-pane="providers">
-        <p style="margin:0 0 12px;opacity:.75">Every provider runs through the local OpenCodex proxy. The composer's <b>OpenRouter</b>, <b>Vercel</b>, <b>Cheaper Inference</b> and <b>abliteration.ai</b> selections are just filtered views over the upstreams you configure here — set their keys below, or add any of 40+ other upstreams via OpenCodex. Saving a key restarts the proxy so it takes effect.</p>
+        <p style="margin:0 0 12px;opacity:.75">Every provider runs through the local OpenCodex proxy. The composer's <b>OpenRouter</b>, <b>Vercel</b>, <b>Cheaper Inference</b>, <b>abliteration.ai</b> and <b>NEAR AI Cloud</b> selections are just filtered views over the upstreams you configure here — set their keys below, or add any of 40+ other upstreams via OpenCodex. Saving a key restarts the proxy so it takes effect.</p>
         <div class="field">
           <label>OpenRouter API key ${keyBadge(state.keys.openrouter)}</label>
           <div class="key-row">
@@ -6416,6 +6423,14 @@ function openSettings(force = false) {
             ${state.keys.abliteration ? '<button class="key-clear" id="s-ab-clear" title="Remove key">Remove</button>' : ""}
           </div>
           <p style="margin:6px 0 0;opacity:.75">Abliterated (refusal-suppressed) models, served OpenAI- and Anthropic-compatible from <code>api.abliteration.ai</code>.</p>
+        </div>
+        <div class="field">
+          <label>NEAR AI Cloud API key ${keyBadge(state.keys.nearAi)}</label>
+          <div class="key-row">
+            <input id="s-na" class="${state.keys.nearAi ? "saved" : ""}" type="password" placeholder="${state.keys.nearAi ? "•••••••••••••• — leave blank to keep" : "NEAR AI Cloud key"}" />
+            ${state.keys.nearAi ? '<button class="key-clear" id="s-na-clear" title="Remove key">Remove</button>' : ""}
+          </div>
+          <p style="margin:6px 0 0;opacity:.75">OpenAI-compatible, from <code>cloud-api.near.ai</code>. NEAR's own models (GLM, Qwen, Kimi, gpt-oss) run inside Trusted Execution Environments, so prompts and outputs stay private to the enclave. The OpenAI, Anthropic and Gemini models it also lists are relayed to those providers and do <b>not</b> get that guarantee.</p>
         </div>
         <div class="field">
           <label>Other providers via OpenCodex <span id="s-ocx-status" class="unset-badge"></span></label>
@@ -6488,16 +6503,19 @@ function openSettings(force = false) {
   const vcInput = bg.querySelector("#s-vc") as HTMLInputElement;
   const ciInput = bg.querySelector("#s-ci") as HTMLInputElement;
   const abInput = bg.querySelector("#s-ab") as HTMLInputElement;
+  const naInput = bg.querySelector("#s-na") as HTMLInputElement;
   const persSel = bg.querySelector("#s-pers") as HTMLSelectElement;
   const dirInput = bg.querySelector("#s-dir") as HTMLInputElement;
   bg.querySelector("#s-pick")!.addEventListener("click", async () => {
     const d = await invoke<string | null>("pick_directory");
     if (d) dirInput.value = d;
   });
-  const clearKey = async (which: "openrouter_api_key" | "vercel_api_key" | "cheaper_inference_api_key" | "abliteration_api_key") => {
+  const clearKey = async (which: "openrouter_api_key" | "vercel_api_key" | "cheaper_inference_api_key" | "abliteration_api_key" | "near_ai_api_key") => {
     await invoke("save_settings", { args: { [which]: "" } });
     const s = await invoke<SettingsView>("get_settings");
-    state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key };
+    state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key, nearAi: s.has_near_ai_key };
+    // A key decides whether a gated provider is listed, so re-read the list.
+    state.providers = await invoke<ProviderInfo[]>("list_providers");
     bg.remove();
     document.removeEventListener("keydown", onEsc);
     openSettings(force);
@@ -6507,16 +6525,19 @@ function openSettings(force = false) {
   bg.querySelector("#s-vc-clear")?.addEventListener("click", () => clearKey("vercel_api_key"));
   bg.querySelector("#s-ci-clear")?.addEventListener("click", () => clearKey("cheaper_inference_api_key"));
   bg.querySelector("#s-ab-clear")?.addEventListener("click", () => clearKey("abliteration_api_key"));
+  bg.querySelector("#s-na-clear")?.addEventListener("click", () => clearKey("near_ai_api_key"));
   // Enter in a key field saves just that key and shows it as set (badge → Saved,
   // masked placeholder), without discarding other unsaved fields in the modal.
-  const saveKeyInline = async (which: "openrouter_api_key" | "vercel_api_key" | "cheaper_inference_api_key" | "abliteration_api_key", inputEl: HTMLInputElement) => {
+  const saveKeyInline = async (which: "openrouter_api_key" | "vercel_api_key" | "cheaper_inference_api_key" | "abliteration_api_key" | "near_ai_api_key", inputEl: HTMLInputElement) => {
     const val = inputEl.value.trim();
     if (!val) return;
     inputEl.disabled = true;
     try {
       await invoke("save_settings", { args: { [which]: val } });
       const s = await invoke<SettingsView>("get_settings");
-      state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key };
+      state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key, nearAi: s.has_near_ai_key };
+      // A key decides whether a gated provider is listed, so re-read the list.
+      state.providers = await invoke<ProviderInfo[]>("list_providers");
       inputEl.value = "";
       inputEl.classList.add("saved");
       inputEl.placeholder = "•••••••••••••• — leave blank to keep";
@@ -6533,6 +6554,7 @@ function openSettings(force = false) {
   vcInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveKeyInline("vercel_api_key", vcInput); } });
   ciInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveKeyInline("cheaper_inference_api_key", ciInput); } });
   abInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveKeyInline("abliteration_api_key", abInput); } });
+  naInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveKeyInline("near_ai_api_key", naInput); } });
   // Theme (live-applies on change; persisted by applyTheme).
   bg.querySelector("#s-theme")?.addEventListener("change", (e) =>
     applyTheme((e.target as HTMLSelectElement).value));
@@ -6834,6 +6856,7 @@ function openSettings(force = false) {
         vercel_api_key: vcInput.value ? vcInput.value : null,
         cheaper_inference_api_key: ciInput.value ? ciInput.value : null,
         abliteration_api_key: abInput.value ? abInput.value : null,
+        near_ai_api_key: naInput.value ? naInput.value : null,
         personality: persSel.value,
         custom_instructions: (bg.querySelector("#s-custom") as HTMLTextAreaElement).value,
         working_dir: dirInput.value || null,
@@ -6842,7 +6865,9 @@ function openSettings(force = false) {
       },
     });
     const s = await invoke<SettingsView>("get_settings");
-    state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key };
+    state.keys = { openrouter: s.has_openrouter_key, vercel: s.has_vercel_key, cheaperInference: s.has_cheaper_inference_key, abliteration: s.has_abliteration_key, nearAi: s.has_near_ai_key };
+    // A key decides whether a gated provider is listed, so re-read the list.
+    state.providers = await invoke<ProviderInfo[]>("list_providers");
     state.personality = s.personality;
     state.customInstructions = s.custom_instructions ?? "";
     state.workingDir = s.working_dir;

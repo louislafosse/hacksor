@@ -42,6 +42,11 @@ pub enum Provider {
     /// abliteration.ai — OpenAI- and Anthropic-compatible gateway serving
     /// abliterated (refusal-suppressed) models.
     Abliteration,
+    /// NEAR AI Cloud — OpenAI-compatible gateway whose own GPU fleet serves
+    /// models inside Trusted Execution Environments, so prompts and outputs are
+    /// private to the enclave. Third-party models (OpenAI, Anthropic, Gemini)
+    /// are relayed under NEAR's account and do NOT inherit that guarantee.
+    NearAi,
     /// OpenCodex proxy — routes to 40+ upstream providers (Ollama, Anthropic,
     /// Gemini, Groq, Together, …) by `provider/model` id.
     OpenCodex,
@@ -55,16 +60,18 @@ impl Provider {
                 Provider::CheaperInference
             }
             "abliteration" | "abliteration_ai" | "ablit" => Provider::Abliteration,
+            "near_ai" | "near-ai" | "nearai" | "near" => Provider::NearAi,
             "opencodex" | "ocx" => Provider::OpenCodex,
             _ => Provider::OpenRouter,
         }
     }
 
-    pub const ALL: [Provider; 5] = [
+    pub const ALL: [Provider; 6] = [
         Provider::OpenRouter,
         Provider::Vercel,
         Provider::CheaperInference,
         Provider::Abliteration,
+        Provider::NearAi,
         Provider::OpenCodex,
     ];
 
@@ -77,6 +84,7 @@ impl Provider {
             Provider::Vercel => "vercel",
             Provider::CheaperInference => "cheaper_inference",
             Provider::Abliteration => "abliteration",
+            Provider::NearAi => "near_ai",
             Provider::OpenCodex => "opencodex",
         }
     }
@@ -98,6 +106,7 @@ impl Provider {
             Provider::Vercel => Some("vercel-ai-gateway"),
             Provider::CheaperInference => Some("cheaper-inference"),
             Provider::Abliteration => Some("abliteration"),
+            Provider::NearAi => Some("near-ai"),
             Provider::OpenCodex => None,
         }
     }
@@ -136,6 +145,18 @@ impl Provider {
                 "--base-url",
                 "https://api.abliteration.ai/v1",
             ],
+            // NEAR AI is not in ocx's registry either (107 presets, checked),
+            // so it is a custom upstream. `openai-chat` for the same reason as
+            // the two above: most of NEAR's own TEE-hosted models are open
+            // weights (GLM, Qwen, Kimi, gpt-oss), which is exactly the
+            // population that writes tool calls into message text instead of
+            // emitting them structurally, and only that adapter repairs them.
+            Provider::NearAi => &[
+                "--adapter",
+                "openai-chat",
+                "--base-url",
+                "https://cloud-api.near.ai/v1",
+            ],
             _ => &[],
         }
     }
@@ -156,6 +177,7 @@ impl Provider {
             Provider::Vercel => "AI_GATEWAY_API_KEY",
             Provider::CheaperInference => "CHEAPER_INFERENCE_API_KEY",
             Provider::Abliteration => "ABLITERATION_API_KEY",
+            Provider::NearAi => "NEAR_AI_API_KEY",
             Provider::OpenCodex => "OPENCODEX_API_AUTH_TOKEN",
         }
     }
@@ -176,6 +198,7 @@ impl Provider {
             Provider::Vercel => "Vercel AI Gateway",
             Provider::CheaperInference => "Cheaper Inference",
             Provider::Abliteration => "abliteration.ai",
+            Provider::NearAi => "NEAR AI Cloud (TEE)",
             Provider::OpenCodex => "OpenCodex (any provider)",
         }
     }
@@ -390,6 +413,38 @@ mod tests {
         assert!(Provider::OpenRouter.ocx_custom_args().is_empty());
         assert!(Provider::Vercel.ocx_custom_args().is_empty());
         assert!(Provider::OpenCodex.ocx_custom_args().is_empty());
+    }
+
+    #[test]
+    fn near_ai_is_a_custom_tee_upstream() {
+        // Not in ocx's registry (107 presets, checked), so `provider add` has to
+        // carry its adapter and base URL, exactly like the other two customs.
+        let args = Provider::NearAi.ocx_custom_args();
+        assert!(args.contains(&"--adapter") && args.contains(&"openai-chat"));
+        assert!(args.contains(&"https://cloud-api.near.ai/v1"));
+        assert_eq!(Provider::NearAi.ocx_upstream(), Some("near-ai"));
+        assert_eq!(Provider::NearAi.env_key(), "NEAR_AI_API_KEY");
+        // Every spelling the settings file or a hand edit might hold.
+        for alias in ["near_ai", "near-ai", "nearai", "near"] {
+            assert_eq!(Provider::parse(alias), Provider::NearAi, "parse({alias})");
+        }
+        // Having its own composer entry means the OpenCodex view must NOT also
+        // list its models, or the same model appears under two providers.
+        // NEAR's own ids carry a vendor prefix (`zai-org/GLM-5.1-FP8`). ocx
+        // flattens that slash to a dash in the id it routes on and keeps the
+        // readable one as the label, so `namespaced` has exactly one slash.
+        // Shape taken from a live `ocx models live --provider openrouter`,
+        // which does the same to `~anthropic/claude-fable-latest`.
+        let catalog = r#"[
+            {"namespaced":"near-ai/~zai-org-GLM-5.1-FP8","id":"~zai-org/GLM-5.1-FP8","provider":"near-ai"},
+            {"namespaced":"anthropic/claude-opus-4-6","id":"claude-opus-4-6","provider":"anthropic"}
+        ]"#;
+        let mine = parse_live_models(catalog, Some("near-ai"));
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, "near-ai/~zai-org-GLM-5.1-FP8");
+        assert_eq!(mine[0].display_name, "~zai-org/GLM-5.1-FP8");
+        let direct = parse_live_models(catalog, None);
+        assert!(direct.iter().all(|m| !m.id.starts_with("near-ai/")), "{direct:?}");
     }
 
     #[test]

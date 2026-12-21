@@ -138,6 +138,114 @@ fn copy_catalog_once(source: &std::path::Path, dest: &std::path::Path) -> Have {
     }
 }
 
+/// Add to codex's catalog every live model it is missing, so each one carries
+/// its real context window. Returns the new JSON and how many rows were added.
+///
+/// ocx only writes the models it routes by default. That left near-ai out of
+/// the file entirely even though `ocx provider test` reported 63 models
+/// reachable, so codex fell back to its built-in 272_000-token window and
+/// compacted a 1_048_576-token model at a quarter of its size. The rows ocx
+/// does write are keyed by `slug`, which is the same namespaced id the composer
+/// hands to `thread/start`, so a merged row is looked up the same way.
+///
+/// shortcut: a new row is cloned from an existing one and only its identity and
+/// size fields are replaced, so it inherits that row's capability flags.
+/// Upgrade to per-model capabilities if codex starts reading them from here.
+fn merged_catalog(catalog: &str, live: &str) -> Option<(String, usize)> {
+    let mut doc: serde_json::Value = serde_json::from_str(catalog).ok()?;
+    // The real file is {"models": [...]}; a bare array is accepted too, so a
+    // shape change does not silently turn the merge into a no-op.
+    let rows = if doc.is_array() {
+        &mut doc
+    } else {
+        doc.get_mut("models")?
+    }
+    .as_array_mut()?;
+    let template = rows.first()?.clone();
+    let mut have: std::collections::HashSet<String> = rows
+        .iter()
+        .filter_map(|m| m.get("slug").and_then(|s| s.as_str()).map(String::from))
+        .collect();
+    let live: Vec<serde_json::Value> = models::parse_json_lenient(live)?;
+    let mut added = 0usize;
+    for m in live {
+        let Some(slug) = m.get("namespaced").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let ctx = m
+            .get("contextWindow")
+            .or_else(|| m.get("context_window"))
+            .and_then(|c| c.as_u64())
+            .unwrap_or(0);
+        // A row with no window would claim one from the template it was cloned
+        // from, which is worse than letting codex use its own default.
+        if ctx == 0 || !have.insert(slug.to_string()) {
+            continue;
+        }
+        let mut row = template.clone();
+        // A full row is ~86 KB, two thirds of it `model_messages`. Cloning that
+        // for every merged model took the catalog from 19 MB to 85 MB.
+        // `base_instructions` MUST stay: codex refuses to parse a catalog where
+        // a model has neither it nor `model_messages.instructions_template`,
+        // and the two hold the same string. Dropping `model_messages` costs a
+        // merged model only codex's defaults for things like confirmation
+        // policies, and these models had no row at all before.
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("model_messages");
+        }
+        row["slug"] = serde_json::Value::from(slug);
+        row["display_name"] = serde_json::Value::from(
+            m.get("id").and_then(|s| s.as_str()).unwrap_or(slug),
+        );
+        row["context_window"] = serde_json::Value::from(ctx);
+        // The ratio every row ocx writes already uses.
+        row["auto_compact_token_limit"] = serde_json::Value::from(ctx * 9 / 10);
+        rows.push(row);
+        added += 1;
+    }
+    if added == 0 {
+        return None;
+    }
+    Some((serde_json::to_string(&doc).ok()?, added))
+}
+
+/// Merge the live models into the catalog codex reads, in place.
+///
+/// Only the upstream currently selected. `ocx models live` across every
+/// provider was measured at 28s on this machine, and this runs on the startup
+/// path, where it showed as "Starting runtime container" with nothing moving;
+/// one provider takes under a second. The OpenCodex selection has no single
+/// upstream, and its native models are already in the catalog, so it is
+/// skipped.
+///
+/// shortcut: only the selected provider is merged, so switching provider does
+/// not fix the new one's windows until the next start (codex reads this file
+/// once, at spawn). Upgrade by merging every provider from a cached live
+/// catalog if switching without restarting becomes common.
+async fn merge_live_models(codex_home: &std::path::Path, docker: bool) {
+    let path = codex_home.join("opencodex-catalog.json");
+    let Some(upstream) = std::fs::read_to_string(codex_home.join("hacksor.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("provider").and_then(|p| p.as_str()).map(String::from))
+        .and_then(|p| models::Provider::parse(&p).ocx_upstream())
+    else {
+        return;
+    };
+    let Ok(catalog) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(live) = run_ocx(&["models", "live", "--json", "--provider", upstream], None, docker).await
+    else {
+        return;
+    };
+    if let Some((merged, added)) = merged_catalog(&catalog, &live) {
+        if std::fs::write(&path, merged).is_ok() {
+            eprintln!("hacksor: added {added} {upstream} model(s) ocx did not sync to codex's catalog");
+        }
+    }
+}
+
 pub async fn ocx_catalog_snapshot(docker: bool, codex_home: &std::path::Path) -> Option<String> {
     const NAME: &str = "opencodex-catalog.json";
     // ocx writes this file once model discovery finishes, which was measured at
@@ -196,7 +304,10 @@ pub async fn ocx_catalog_snapshot(docker: bool, codex_home: &std::path::Path) ->
     let mut have_stale = false;
     loop {
         match attempt().await {
-            Have::Fresh => return Some(dest),
+            Have::Fresh => {
+                merge_live_models(codex_home, docker).await;
+                return Some(dest);
+            }
             // Shorten the wait as soon as something usable is there.
             Have::Stale => {
                 if !have_stale {
@@ -210,7 +321,12 @@ pub async fn ocx_catalog_snapshot(docker: bool, codex_home: &std::path::Path) ->
             // Returning the stale path still produces a pointer codex can open.
             // Returning None omits the pointer entirely, which is what keeps a
             // missing file from being fatal (it was, on Windows).
-            return if have_stale { Some(dest) } else { None };
+            return if have_stale {
+                merge_live_models(codex_home, docker).await;
+                Some(dest)
+            } else {
+                None
+            };
         }
         tokio::time::sleep(INTERVAL).await;
     }
@@ -872,7 +988,9 @@ pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderIn
             let provider = models::Provider::parse(p.id);
             if !matches!(
                 provider,
-                models::Provider::CheaperInference | models::Provider::Abliteration
+                models::Provider::CheaperInference
+                    | models::Provider::Abliteration
+                    | models::Provider::NearAi
             ) {
                 return true;
             }
@@ -1833,6 +1951,7 @@ pub struct SettingsView {
     pub has_vercel_key: bool,
     pub has_cheaper_inference_key: bool,
     pub has_abliteration_key: bool,
+    pub has_near_ai_key: bool,
     pub personality: Option<String>,
     pub custom_instructions: Option<String>,
     pub working_dir: String,
@@ -1853,6 +1972,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, St
         has_vercel_key: s.key_for(Provider::Vercel).is_some(),
         has_cheaper_inference_key: s.key_for(Provider::CheaperInference).is_some(),
         has_abliteration_key: s.key_for(Provider::Abliteration).is_some(),
+        has_near_ai_key: s.key_for(Provider::NearAi).is_some(),
         personality: s.personality.clone(),
         custom_instructions: s.custom_instructions.clone(),
         working_dir: s.working_dir.clone(),
@@ -1872,6 +1992,7 @@ pub struct SaveSettingsArgs {
     pub vercel_api_key: Option<String>,
     pub cheaper_inference_api_key: Option<String>,
     pub abliteration_api_key: Option<String>,
+    pub near_ai_api_key: Option<String>,
     pub personality: Option<String>,
     pub custom_instructions: Option<String>,
     pub working_dir: Option<String>,
@@ -1930,6 +2051,14 @@ pub async fn save_settings(
         needs_restart |= changed;
         keys_changed |= changed;
         s.abliteration_api_key = v;
+    }
+    if let Some(k) = args.near_ai_api_key {
+        let t = k.trim().to_string();
+        let v = if t.is_empty() { None } else { Some(t) };
+        let changed = v != s.near_ai_api_key;
+        needs_restart |= changed;
+        keys_changed |= changed;
+        s.near_ai_api_key = v;
     }
     if let Some(p) = args.personality {
         s.personality = if p.trim().is_empty() { None } else { Some(p) };
@@ -6446,6 +6575,54 @@ mod catalog_tests {
         assert_eq!(q, "'/Users/me/Library/Application Support/app/codex-home'");
         // An embedded quote must not end the quoting early.
         assert_eq!(super::sh_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+    }
+
+    #[test]
+    fn missing_models_are_merged_with_their_real_window() {
+        use super::merged_catalog;
+        // One row already present, shaped like the real file.
+        // The shape ocx actually writes: an object with a "models" array.
+        // Heavy fields included on purpose: the real rows carry them, and the
+        // merge must not copy them into the rows it adds.
+        let catalog = r#"{"models":[{"slug":"openrouter/a","display_name":"a","context_window":272000,
+            "auto_compact_token_limit":244800,"effective_context_window_percent":95,
+            "model_messages":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "base_instructions":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}]}"#;
+        // ocx knows three: one already in the catalog, one with a real window,
+        // and one with no window at all.
+        let live = r#"[
+            {"namespaced":"openrouter/a","id":"a","contextWindow":272000},
+            {"namespaced":"near-ai/deepseek-ai-DeepSeek-V4.1-Flash","id":"deepseek-ai/DeepSeek-V4.1-Flash","contextWindow":1048576},
+            {"namespaced":"near-ai/nowindow","id":"nowindow"}
+        ]"#;
+        let (out, added) = merged_catalog(catalog, live).expect("should add one row");
+        assert_eq!(added, 1, "only the one with a usable window is added");
+        let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        // The wrapper survives: codex still finds the models where it expects.
+        let rows = doc["models"].as_array().expect("models array is kept");
+        assert_eq!(rows.len(), 2);
+        let new = rows.iter().find(|r| r["slug"] == "near-ai/deepseek-ai-DeepSeek-V4.1-Flash").unwrap();
+        assert_eq!(new["context_window"], 1_048_576u64);
+        // 90%, the ratio every row ocx writes uses; this is what codex compacts at.
+        assert_eq!(new["auto_compact_token_limit"], 943_718u64);
+        // Cloned from the template, so codex still finds the fields it expects.
+        assert_eq!(new["effective_context_window_percent"], 95);
+        assert_eq!(new["display_name"], "deepseek-ai/DeepSeek-V4.1-Flash");
+        // The fields that made the file explode are not carried over, and a
+        // merged row stays small enough that hundreds of them are cheap.
+        assert!(new.get("model_messages").is_none(), "the big field must be dropped");
+        // codex refuses the whole catalog if a model has neither this nor
+        // `model_messages.instructions_template`, so it has to survive.
+        assert_eq!(new["base_instructions"], "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy");
+        // The row already present keeps its own window, not the live one.
+        assert!(rows.iter().filter(|r| r["slug"] == "openrouter/a").count() == 1);
+        // Nothing to add is None, so the file is left untouched.
+        assert!(merged_catalog(catalog, r#"[{"namespaced":"openrouter/a","contextWindow":272000}]"#).is_none());
+        // A bare array still works.
+        let bare = r#"[{"slug":"openrouter/a","context_window":272000}]"#;
+        let (out, n) = merged_catalog(bare, live).expect("bare array is merged too");
+        assert_eq!(n, 1);
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&out).unwrap().len(), 2);
     }
 
     #[test]

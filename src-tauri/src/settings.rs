@@ -20,6 +20,9 @@ pub struct Settings {
     /// abliteration.ai API key (`Authorization: Bearer <key>`).
     #[serde(default)]
     pub abliteration_api_key: Option<String>,
+    /// NEAR AI Cloud API key (`Authorization: Bearer <key>`).
+    #[serde(default)]
+    pub near_ai_api_key: Option<String>,
     #[serde(default = "default_provider")]
     pub provider: String,
     #[serde(default)]
@@ -102,6 +105,7 @@ impl Default for Settings {
             vercel_api_key: None,
             cheaper_inference_api_key: None,
             abliteration_api_key: None,
+            near_ai_api_key: None,
             provider: default_provider(),
             personality: None,
             custom_instructions: None,
@@ -132,6 +136,7 @@ impl Settings {
             Provider::Vercel => self.vercel_api_key.as_deref(),
             Provider::CheaperInference => self.cheaper_inference_api_key.as_deref(),
             Provider::Abliteration => self.abliteration_api_key.as_deref(),
+            Provider::NearAi => self.near_ai_api_key.as_deref(),
             // OpenCodex is a local proxy; keys live in its own config.
             Provider::OpenCodex => None,
         }
